@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""coordinate - one headless coordinator run per ask (Expansion stage, opt-in, experimental). Stdlib only.
+
+  coordinate [--dry] [--origin attended|unattended] [--timeout SECONDS] <ask file>
+
+The adjutant writes an ask file agents/state/asks/<YYYY-MM-DD>-<n>-<slug>.md (the question, the owner's exact words, constraints, what is
+out of bounds). This runs `claude -p` once, as the coordinator, with agents/prompts/coordinator.md minus its `## Live session` section as the
+system prompt. The run appends one `## View <timestamp>` to THAT ask file: a few sourced facts, a `route:` line, `judgment:` lines,
+`held back:`. It never picks on a what / whether / risk question. If the ask names a handoff, the View's first line is `handoff: <file>`,
+which is what `handoff answered` looks for; the file name comes from the newest handoff whose front matter names this ask (`ask:`). Needs no session tools and no seats: it works from a plain terminal.
+
+Scope is by permission rules (`--permission-mode dontAsk`), not by trust: Read / Grep / Glob, a short read-only Bash list (`rehydrate`,
+`board --band`, `strategist alarms`, `usage report`, git log/show/status/diff, date, jq, cut, ls, wc -l) and Edit/Write on the ask file itself.
+Anything else is denied. The run starts in the repo root (never under ROLES_DIR), so it holds no seat.
+
+The tick's contract, reused: the executable is HATCHERY_CLAUDE_BIN (default `claude`); HATCHERY_CLAUDE_ARGS adds shell-style words and goes
+through the tick's refusals (--settings, --setting-sources, --mcp-config, --plugin-dir, --add-dir, --allowedTools, --bare, --dangerously-*,
+bypassPermissions unless HATCHERY_ALLOW_SKIP_PERMISSIONS=1) PLUS every flag this tool sets itself (permission mode, model, caps, system
+prompt, output format). The caps are read from agents/state/ceiling.json: coordinator_model (default sonnet), coordinator_max_turns (15),
+coordinator_max_usd (0.75); a value that is not a plain model name / positive integer / positive finite number is a refusal. Neither the
+executable nor the extra arguments are read from any file in the repo. The child's environment is an allowlist (PATH, HOME, locale, TERM, TZ,
+TMPDIR, CLAUDE_CONFIG_DIR) plus AGENT_ROLE=coordinator, AGENT_INITIATIVE=coordinate, AGENTS_REPO: a token exported by the caller is not passed on,
+so the run authenticates through the CLI's own login in HOME.
+
+One ledger row goes to agents/state/costs.tsv (id `coordinate`, origin attended|unattended; only unattended counts toward the ceiling, and an
+unattended run exits 0 without running when `agents/bin/ceiling` says spent or cannot tell). The ask file is snapshotted first
+(agents/state/runs/coordinate-*.orig); if the run rewrote text above its View or was killed, the snapshot is put back and a
+`## View ... - failed` line is appended, so a bad run leaves no dirty shared state. A tool that saves by rename (Claude Code's Edit does)
+gives the ask file a new inode; that is accepted only while the path is still a regular file, not a symlink, with one link, owned by this
+user, in the same directory (device and inode) as before the run. Anything else is refused (exit 1, nothing written through it). The file is
+opened by name through the folder's descriptor, taken before the run, without following a link and without blocking (a FIFO or device at the
+path is refused); the path's folder must still be that folder. Every later write goes through that descriptor. Bytes the run left that are
+about to be overwritten by a restore are first saved to agents/state/runs/coordinate-<ts>.rejected, named in the failed View. It runs in the foreground; from a shell tool
+with a short time limit, start it in the background and read the ask file later.
+Exit: 0 a View was written (or an unattended run found the ceiling spent) | 1 the run failed (a failed View was appended, or nothing was
+changed) | 2 usage, AGENTS_REPO, or a refusal. --dry prints the command and the rules and runs nothing. Needs AGENTS_REPO.
+"""
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+ASK_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-\d+-[a-z0-9][a-z0-9-]*\.md$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$")
+TIMEOUT = 300
+HERE = Path(__file__).resolve().parent
+
+ALLOW_STATIC = [
+    "Read(/**)",
+    "Bash(agents/bin/rehydrate*)", "Bash(agents/bin/board --band*)", "Bash(agents/bin/strategist alarms*)", "Bash(agents/bin/usage report*)",
+    "Bash(git log *)", "Bash(git show *)", "Bash(git status*)", "Bash(git diff *)",
+    "Bash(date)", "Bash(date +*)", "Bash(wc -l)", "Bash(jq *)", "Bash(cut *)", "Bash(ls)", "Bash(ls *)",
+]
+# The allow list is what grants; this list closes what the harness lets through in dontAsk mode whatever the allow list says (file readers,
+# tree walkers, shells, interpreters, egress, git writes, glob and substitution characters, paths that leave the repo, credential-shaped names).
+DENY = [
+    "Bash(*--output*)", "Bash(*--no-index*)", "Bash(*--ext-diff*)", "Bash(*--textconv*)", "Bash(git -c*)", "Bash(git -C*)", "Bash(git --*)",
+    "Bash(date *-f*)", "Bash(date *-s*)", "Bash(date *--file*)", "Bash(date *--set*)", "Bash(sort*)",
+    "Bash(*>*)", "Bash(*<(*)", "Bash(*$*)", "Bash(*`*)", "Bash(jq*env*)", "Bash(jq*-f*)", "Bash(jq*--*file*)", "Bash(jq*-L*)", "Bash(jq* */*)",
+    "Bash(cut* */*)", "Bash(cut*-f*agents*)",
+    "Bash(cat*)", "Bash(head*)", "Bash(tail*)", "Bash(less*)", "Bash(more*)", "Bash(tac*)", "Bash(nl *)", "Bash(od *)", "Bash(xxd*)", "Bash(strings*)",
+    "Bash(grep*)", "Bash(egrep*)", "Bash(fgrep*)", "Bash(rg*)", "Bash(find*)", "Bash(tree*)", "Bash(du*)", "Bash(diff*)", "Bash(cmp*)", "Bash(paste*)",
+    "Bash(awk*)", "Bash(gawk*)", "Bash(sed*)", "Bash(perl*)", "Bash(python*)", "Bash(ruby*)", "Bash(node*)", "Bash(bash*)", "Bash(sh *)", "Bash(xargs*)",
+    "Bash(git grep*)", "Bash(git ls-files*)", "Bash(git clean*)", "Bash(*--no-exclude-standard*)", "Bash(*--untracked*)", "Bash(*--ignored*)",
+    "Bash(ls*sessions*)", "Bash(ls*runs*)", "Bash(env*)", "Bash(printenv*)", "Bash(set *)", "Bash(ls -*R*)", "Bash(ls *-R*)", "Bash(ls *--recurs*)",
+    "Bash(file *)", "Bash(stat*)", "Bash(wc * *)", "Bash(*agents/state*)",
+    "Bash(* /*)", "Bash(* ~*)", "Bash(*../*)", "Bash(*/..*)", "Bash(*/home/*)",
+    "Bash(*.kube*)", "Bash(*.ssh*)", "Bash(*.aws*)", "Bash(*.gnupg*)", "Bash(*.netrc*)", "Bash(*.env*)", "Bash(*kubeconfig*)", "Bash(*/.claude*)",
+    "Bash(*credential*)", "Bash(*cookies*)", "Bash(*/etc/shadow*)",
+    "Bash(curl*)", "Bash(wget*)", "Bash(nc *)", "Bash(ssh*)", "Bash(scp*)",
+    "Bash(git push*)", "Bash(git commit*)", "Bash(git add*)", "Bash(git checkout*)", "Bash(git reset*)", "Bash(git stash*)", "Bash(git rebase*)",
+    "Bash(agents/bin/strategist run*)", "Bash(agents/bin/strategist close*)", "Bash(agents/bin/tick*)", "Bash(agents/bin/act*)",
+    "Bash(agents/bin/drift*)", "Bash(agents/bin/handoff*)", "Bash(agents/bin/star*)", "Bash(agents/bin/rotate*)", "Bash(agents/bin/coordinate*)",
+    "Bash(agents/bin/note-to-overmind*)",
+    "Read(**/.env*)", "Read(**/*.pem)", "Read(**/*.key)", "Read(**/*kubeconfig*)", "Read(/agents/state/ceiling.json)",
+    "Read(/agents/state/runs/**)", "Read(/agents/state/sessions/**)",
+    "Read(~/.ssh/**)", "Read(~/.gnupg/**)", "Read(~/.aws/**)", "Read(~/.kube/**)", "Read(~/.config/**)", "Read(~/.claude/**)", "Read(~/.claude.json)",
+    "Read(~/.netrc)", "Read(~/.git-credentials)", "Read(~/.*env*)", "Read(~/.*_history)", "Read(//proc/**)", "Read(//etc/ssh/**)", "Read(//etc/shadow)",
+    "WebFetch", "WebSearch", "Agent", "Task",
+    "Bash(*\\**)", "Bash(*?*)", "Bash(*[*)", "Bash(*{*)", "Bash(*runs*)", "Bash(*sessions*)", "Bash(*jsonl*)", "Bash(*projects*)",
+    "Bash(rev*)", "Bash(base64*)", "Bash(base32*)", "Bash(uniq*)", "Bash(fold*)", "Bash(hexdump*)", "Bash(tr *)", "Bash(iconv*)", "Bash(column*)",
+    "Bash(split*)", "Bash(comm *)", "Bash(join *)", "Bash(look *)", "Bash(expand*)", "Bash(fmt *)", "Bash(pr *)", "Bash(shuf*)", "Bash(tee*)",
+    "Bash(dd *)", "Bash(cp *)", "Bash(mv *)", "Bash(zcat*)", "Bash(gzip*)", "Bash(gunzip*)", "Bash(tar *)", "Bash(zip*)", "Bash(unzip*)",
+    "Glob(/agents/state/runs/**)", "Glob(/agents/state/sessions/**)", "Grep(/agents/state/runs/**)", "Grep(/agents/state/sessions/**)",
+]
+
+ENV_KEEP = re.compile(r"^(PATH|HOME|USER|LOGNAME|SHELL|LANG|LC_[A-Z_]+|TERM|TZ|TMPDIR|CLAUDE_CONFIG_DIR)$")
+
+# The tick's refusals, verbatim in effect, plus every flag coordinate sets itself (an extra copy could widen what the run may do).
+BAD_FLAGS = {"--settings", "--setting-sources", "--mcp-config", "--plugin-dir", "--add-dir", "--allowedtools", "--allowed-tools",
+             "--bare", "--permission-prompt-tool", "--strict-mcp-config",
+             "--permission-mode", "--disallowedtools", "--disallowed-tools", "--tools", "--model", "--max-turns", "--max-budget-usd",
+             "--append-system-prompt", "--append-system-prompt-file", "--system-prompt", "--system-prompt-file", "--output-format",
+             "--agents", "--print", "-p", "--resume", "-r", "--continue", "-c"}
+
+
+def die(msg, code=2):
+    print(f"coordinate: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def repo_root():
+    r = os.environ.get("AGENTS_REPO", "")
+    if not r.startswith("/") or not os.path.isdir(r):
+        die("AGENTS_REPO must be set to the absolute path of this repo (the kit's SETUP puts it in Claude Code's settings)")
+    return Path(os.path.realpath(r))
+
+
+def ask_path(rt, arg):
+    """A regular, non-symlink file named like an ask, directly in <repo>/agents/state/asks/. Relative paths resolve against the repo."""
+    asks = rt / "agents" / "state" / "asks"
+    if os.path.realpath(str(asks)) != str(asks):
+        die("agents/state/asks (or a folder above it) is a symlink - refused")
+    p = Path(arg) if os.path.isabs(arg) else rt / arg
+    p = Path(os.path.normpath(str(p)))
+    if p.parent != asks:
+        die(f"refused: {arg} is not directly inside agents/state/asks/")
+    if not ASK_RE.match(p.name):
+        die(f"refused: {p.name} does not match YYYY-MM-DD-<n>-<slug>.md")
+    if p.is_symlink():
+        die(f"refused: {arg} is a symlink")
+    if not p.is_file():
+        die(f"{arg} does not exist")
+    return p
+
+
+def caps(rt):
+    try:
+        c = json.loads((rt / "agents/state/ceiling.json").read_text())
+        if not isinstance(c, dict):
+            raise ValueError
+    except FileNotFoundError:
+        c = {}
+    except (OSError, ValueError):
+        die("agents/state/ceiling.json is unreadable or not a JSON object - refused")
+    model = c.get("coordinator_model", "sonnet")
+    turns = c.get("coordinator_max_turns", 15)
+    usd = c.get("coordinator_max_usd", 0.75)
+    if not isinstance(model, str) or not MODEL_RE.match(model):
+        die("ceiling.json: coordinator_model is not a plain model name - refused")
+    if isinstance(turns, bool) or not isinstance(turns, int) or not 1 <= turns <= 200:
+        die("ceiling.json: coordinator_max_turns must be an integer from 1 to 200 - refused")
+    if isinstance(usd, bool) or not isinstance(usd, (int, float)) or not math.isfinite(usd) or not 0 < usd <= 50:
+        die("ceiling.json: coordinator_max_usd must be a number above 0 and at most 50 - refused")
+    return model, turns, usd
+
+
+def extra_args():
+    raw = os.environ.get("HATCHERY_CLAUDE_ARGS", "")
+    allow_skip = os.environ.get("HATCHERY_ALLOW_SKIP_PERMISSIONS", "") == "1"
+    try:
+        args = shlex.split(raw)
+    except ValueError as e:
+        die(f"HATCHERY_CLAUDE_ARGS does not parse ({e}) - refused")
+    for a in args:
+        name = a.partition("=")[0]
+        low = name.lower()
+        if low in BAD_FLAGS:
+            die(f"{name} is not allowed in HATCHERY_CLAUDE_ARGS (it can switch off the hooks or widen the run) - refused")
+        if (low.startswith("--dangerously-") or low.startswith("--allow-dangerously-") or "bypasspermissions" in a.lower()) and not allow_skip:
+            die(f"{a} skips permissions; only the unit may allow it (HATCHERY_ALLOW_SKIP_PERMISSIONS=1) - refused")
+    return args
+
+
+LIVE_HDR = re.compile(r"^## Live session\s*$")
+
+
+def headless_prompt(text):
+    """coordinator.md minus its `## Live session` section (a section runs to the next `## ` heading)."""
+    out, skip = [], False
+    for ln in text.splitlines(keepends=True):
+        if LIVE_HDR.match(ln):
+            skip = True
+            continue
+        if skip and ln.startswith("## "):
+            skip = False
+        if not skip:
+            out.append(ln)
+    return "".join(out)
+
+
+def handoff_for(rt, ask_rel):
+    """The newest handoff file (agents/state/handoffs/<name>.md) whose front matter says `ask: <this ask>`, by name; None if there is none."""
+    hd = rt / "agents" / "state" / "handoffs"
+    if os.path.realpath(str(hd)) != str(hd):
+        return None
+    found = None
+    try:
+        files = sorted(hd.glob("*.md"))
+    except OSError:
+        return None
+    for f in files:
+        if not ASK_RE.match(f.name) or f.is_symlink() or not f.is_file():
+            continue
+        try:
+            with open(f, errors="replace") as fh:
+                head = fh.read(4000)
+        except OSError:
+            continue
+        m = re.match(r"---\n(.*?)\n---", head, re.S)
+        for ln in (m.group(1).split("\n") if m else []):
+            k, _, v = ln.partition(":")
+            if k.strip() == "ask" and v.strip() == ask_rel:
+                found = f.name
+    return found
+
+
+def views(text):
+    return len(re.findall(r"^## View(\s|$)", text, re.M))
+
+
+def ledger(rt, model, result, origin, dur_fallback):
+    state = rt / "agents" / "state"
+    f = state / "costs.tsv"
+    r = result if isinstance(result, dict) else {}
+
+    def num(v, kind):
+        try:
+            x = kind(v)
+            return str(x) if (kind is int or math.isfinite(x)) and not isinstance(v, bool) else "null"
+        except (TypeError, ValueError):
+            return "null"
+    sub = re.sub(r"[^A-Za-z0-9_-]", "", str(r.get("subtype", "no-result")))[:40] or "no-result"
+    dur = num(int((r.get("duration_ms") or 0) / 1000), int) if isinstance(r.get("duration_ms"), (int, float)) else str(dur_fallback)
+    row = "\t".join([dt.datetime.now().astimezone().isoformat(timespec="seconds"), "coordinate", model,
+                     num(r.get("num_turns"), int), num(r.get("total_cost_usd"), float), dur, sub, origin])
+    new = not f.exists()
+    with open(f, "a") as fh:
+        if new:
+            fh.write("ts\tid\tmodel\tturns\tcost_usd\tduration_s\tsubtype\torigin\n")
+        fh.write(row + "\n")
+    return sub
+
+
+def parse_result(text):
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return {}
+    if isinstance(v, list):
+        v = next((x for x in reversed(v) if isinstance(x, dict) and x.get("type") == "result"), {})
+    return v if isinstance(v, dict) else {}
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="coordinate", add_help=True)
+    ap.add_argument("ask")
+    ap.add_argument("--dry", action="store_true")
+    ap.add_argument("--timeout", type=int, default=TIMEOUT)
+    ap.add_argument("--origin", choices=["attended", "unattended"], default="attended")
+    a = ap.parse_args()
+    if not 1 <= a.timeout <= 900:
+        die("--timeout must be 1 to 900 seconds")
+    rt = repo_root()
+    p = ask_path(rt, a.ask)
+    ask_rel = os.path.relpath(p, rt)
+    model, turns, usd = caps(rt)
+    extra = extra_args()
+    src = rt / "agents" / "prompts" / "coordinator.md"
+    if src.is_symlink() or not src.is_file():
+        die("agents/prompts/coordinator.md is missing (or a symlink) - refused")
+    sys_text = headless_prompt(src.read_text())
+    claude = os.environ.get("HATCHERY_CLAUDE_BIN", "") or "claude"
+    allow = ALLOW_STATIC + [f"Edit(/{ask_rel})", f"Write(/{ask_rel})"]
+    now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    hname = handoff_for(rt, ask_rel)
+    prompt = (f"COORDINATE\nNow: {now}\nAsk file: {ask_rel}\n"
+              "Your instructions are already in the system prompt (do not open agents/prompts/coordinator.md). "
+              "Read the ask file, gather the facts, and append one `## View <timestamp>` to the ask file.\n")
+    if hname:
+        prompt += (f"View first line: handoff: {hname}\n"
+                   "Put that line, verbatim, as the very first line under your `## View` heading: it is how the handoff is marked answered.\n")
+    else:
+        prompt += "If the ask names a handoff (a line `handoff: <file>`), make that line the first line under the View heading, verbatim.\n"
+
+    def build(sys_file):
+        return [claude, "-p", prompt, "--model", model, "--max-turns", str(turns), "--max-budget-usd", str(usd),
+                "--append-system-prompt-file", sys_file, "--permission-mode", "dontAsk",
+                "--allowedTools", *allow, "--disallowedTools", *DENY, "--strict-mcp-config", "--output-format", "json", *extra]
+
+    if a.dry:
+        print("coordinate (dry run): nothing is executed, written or called")
+        print(f"ask: {ask_rel}   model: {model}   max turns: {turns}   max usd: {usd}   origin: {a.origin}")
+        print("system prompt: agents/prompts/coordinator.md without its `## Live session` section (%d bytes)" % len(sys_text.encode()))
+        print("command: " + " ".join(shlex.quote(x) for x in build("<system prompt file>")))
+        print("allow:\n  " + "\n  ".join(allow))
+        print("deny:\n  " + "\n  ".join(DENY))
+        return 0
+    if shutil.which(claude) is None:
+        die(f"{claude}: not found (set HATCHERY_CLAUDE_BIN to the claude executable)")
+    if a.origin == "unattended":
+        ceil = HERE / "ceiling"
+        ok = ceil.is_file() and subprocess.run([str(ceil)], capture_output=True, timeout=30, env={**os.environ, "AGENTS_REPO": str(rt)}).returncode == 0
+        if not ok:
+            print("coordinate: ceiling spent or unreadable - exit", file=sys.stderr)
+            return 0
+    state = rt / "agents" / "state"
+    runs = state / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    ts = "%s-%d" % (dt.datetime.now().strftime("%Y%m%d-%H%M%S"), os.getpid())
+    orig = p.read_bytes()
+    st0 = os.stat(p)
+    ident0 = (st0.st_dev, st0.st_ino)
+    dirfd = os.open(str(p.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    dst0 = os.fstat(dirfd)
+    dir0 = (dst0.st_dev, dst0.st_ino)
+    snap = runs / f"coordinate-{ts}.orig"
+    snap.write_bytes(orig)
+    fd, sys_file = tempfile.mkstemp(prefix=f"coordinate-{ts}-", suffix=".md", dir=str(runs))
+    with os.fdopen(fd, "w") as fh:
+        fh.write(sys_text)
+    env = {k: v for k, v in os.environ.items() if ENV_KEEP.match(k)}
+    env.update(AGENT_ROLE="coordinator", AGENT_INITIATIVE="coordinate", AGENTS_REPO=str(rt), GIT_OPTIONAL_LOCKS="0")
+    stream = runs / f"coordinate-{ts}.json"
+    killed = False
+    t0 = dt.datetime.now()
+    with open(stream, "w") as sf, open(str(stream) + ".err", "w") as ef:
+        pr = subprocess.Popen(build(sys_file), cwd=str(rt), env=env, stdin=subprocess.DEVNULL, stdout=sf, stderr=ef, start_new_session=True)
+        try:
+            rc = pr.wait(timeout=a.timeout)
+        except subprocess.TimeoutExpired:
+            killed = True
+            try:
+                os.killpg(pr.pid, 9)
+            except OSError:
+                pass
+            rc = pr.wait()
+    try:
+        os.unlink(sys_file)
+    except OSError:
+        pass
+    result = parse_result(stream.read_text(errors="replace"))
+    sub = ledger(rt, model, result, a.origin, int((dt.datetime.now() - t0).total_seconds()))
+    try:
+        fd = open_ask(p, dirfd, ident0, dir0)
+    finally:
+        os.close(dirfd)
+    if fd is None:
+        print(f"coordinate: refused: {ask_rel} changed identity during the run - nothing written through it; the run's output is runs/{stream.name}", file=sys.stderr)
+        return 1
+    with os.fdopen(fd, "r+b", buffering=0) as ask_fh:
+        return finish(ask_fh, ask_rel, orig, snap, stream, killed, a, rc, sub)
+
+
+def open_ask(p, dirfd, ident0, dir0):
+    """Open the ask file after the run and return the descriptor - or None when it is not the file we started with.
+    The file is opened by name through the descriptor of its folder, which was opened before the run (O_NOFOLLOW, O_NONBLOCK, O_NOCTTY,
+    O_CLOEXEC: a link, a FIFO or a device at the path cannot hang or redirect us), and the path's folder must still be that very folder
+    (device and inode, no link in the path). The same inode is accepted as before. A new inode (a tool that saves by rename does this) is
+    accepted only if it is a regular file with one link, owned by this user. Every check is made on the open descriptor, so a swap after
+    the open cannot redirect a later write."""
+    try:
+        d = os.stat(p.parent)
+        if (d.st_dev, d.st_ino) != dir0 or os.path.realpath(str(p.parent)) != str(p.parent):
+            return None
+        fd = os.open(p.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=dirfd)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        ok = stat.S_ISREG(st.st_mode)
+        if ok and (st.st_dev, st.st_ino) != ident0:
+            ok = st.st_nlink == 1 and st.st_uid == os.getuid()
+        d = os.stat(p.parent)
+        if ok and (d.st_dev, d.st_ino) == dir0:
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def put(fh, data):
+    fh.seek(0)
+    fh.truncate(0)
+    fh.write(data)
+
+
+def keep_rejected(snap, cur):
+    """Save the bytes about to be overwritten next to the snapshot (runs/coordinate-<ts>.rejected, new file, mode 600); return its name."""
+    rej = snap.with_suffix(".rejected")
+    fd = os.open(str(rej), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(cur)
+    return rej.name
+
+
+def finish(fh, ask_rel, orig, snap, stream, killed, a, rc, sub):
+    now = dt.datetime.now().astimezone().isoformat(timespec="seconds")
+    fh.seek(0)
+    cur = fh.read()
+    before = views(orig.decode("utf-8", "replace"))
+    note = None
+    if not cur.startswith(orig):
+        rej = keep_rejected(snap, cur)
+        put(fh, orig)
+        cur = orig
+        note = f"restored the ask file from runs/{snap.name} (the run rewrote text above its View; what it left is in runs/{rej})"
+    if killed:
+        rej = keep_rejected(snap, cur) if cur != orig else None
+        put(fh, orig)
+        cur = orig
+        note = ((note + "; ") if note else "") + f"killed after {a.timeout} s, ask file restored from runs/{snap.name}" + (f" (what it left is in runs/{rej})" if rej else "")
+    if not note and views(cur.decode("utf-8", "replace")) > before:
+        print(f"coordinate rc={rc} {sub}: View written to {ask_rel}")
+        return 0
+    note = note or f"run ended (rc={rc}, {sub}) without writing a View"
+    fh.seek(0, os.SEEK_END)
+    fh.write((f"\n## View {now} - failed\n- {note} - source: runs/{stream.name}\n"
+              f"held back: the facts were not gathered; re-run `agents/bin/coordinate {ask_rel}`\n").encode())
+    print(f"coordinate rc={rc} {sub}: {note}")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

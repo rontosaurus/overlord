@@ -166,7 +166,7 @@ c7='((^|[;&|(`]|\$\()[[:space:]]*|(^|[[:space:];&|])((ba|da|z)?sh|eval|ssh[^;&|]
 # only when the protected path is the DESTINATION. It is not a sandbox. It misses git checkout/restore/apply/am, curl -o, wget -O, tar -x/unzip,
 # a path held in a variable, a `cd` first, and anything written from inside an interpreter. For real protection
 # make those files read-only to the agent's user; the Edit/Write deny rules (dropin/) cover the editor tools.
-PROT='(agents/(state/(ceiling\.json|costs\.tsv)|guard\.conf|estate\.env|bin|senses\.d|prompts)|\.config/systemd/|\.claude\.json|\.claude/(settings|hooks|plugins|agents|commands|skills)|(^|[^A-Za-z0-9_.-])plugin/hooks/)'
+PROT='(agents/(state/(ceiling\.json|costs\.tsv)|guard\.conf|seats\.conf|estate\.env|bin|senses\.d|prompts)|\.config/systemd/|\.claude\.json|\.claude/(settings|hooks|plugins|agents|commands|skills)|(^|[^A-Za-z0-9_.-])plugin/hooks/)'
 ptok='[^[:space:];&|]*'"$PROT"'[^[:space:];&|]*'
 if has '(^|[^->=])>>?[[:space:]]*["'"$q"']?[^[:space:];&|<>]*'"$PROT" \
    || has "$c7"'tee\b[^;&|]*'"$PROT" \
@@ -177,7 +177,7 @@ if has '(^|[^->=])>>?[[:space:]]*["'"$q"']?[^[:space:];&|<>]*'"$PROT" \
    || has "$c7"'(cp|install|ln|rsync)\b[^;&|]* '"$ptok"'["'"$q"']?[[:space:]]*($|[;&|)])' \
    || has "$c7"'(cp|install|ln|rsync)\b[^;&|]*(-t|--target-directory)[ =]+'"$ptok" \
    || has "$c7"'crontab([[:space:]]+(-[a-km-zA-Z]|-([[:space:];&|]|$)|[^-[:space:];&|])|[[:space:]]*<|[[:space:]]*($|[;&|]))'; then
-  block H7 "the agent may not write its own control files (agents/state/ceiling.json and costs.tsv, agents/guard.conf, agents/estate.env, agents/bin, agents/senses.d, agents/prompts, .claude/ settings, ~/.claude.json, user systemd units, crontab, the plugin hooks folder). Hand the owner the exact change instead."
+  block H7 "the agent may not write its own control files (agents/state/ceiling.json and costs.tsv, agents/guard.conf, agents/seats.conf, agents/estate.env, agents/bin, agents/senses.d, agents/prompts, .claude/ settings, ~/.claude.json, user systemd units, crontab, the plugin hooks folder). Hand the owner the exact change instead."
 fi
 TXT="$cmd"
 

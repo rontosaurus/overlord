@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""stage-check: the four stages of the kit as commands. Stdlib only; read-only (it runs the gate checks, which write nothing).
+
+  stage-check [hatchery|lair|expansion|hive] [--now ISO] [--repo DIR]
+
+A stage is reached, not installed. With no stage argument it prints all four. Each stage prints one headline, then one line per check:
+
+  <stage>: ok                      every scripted check passed
+  <stage>: missing <what>          at least one scripted check failed (exit 1 for a named stage)
+  <stage>: your judgment (<why>)   a scripted check could not run here, so nothing is claimed (exit 3 for a named stage)
+    pass: ... / fail: ... / your judgment: ...
+    read: <the files this stage read>
+
+A check that only a person can make is printed as `your judgment:` and is never counted as a pass.
+
+  hatchery  plugin/hooks/check-gates.sh ends `0 failed` (when the plugin is found), agents/state/reports/ holds a report;
+            judgment: that you re-ran that report's claims.
+  lair      roadmap/ROADMAP.md has a LOCKED decision row beyond the seed examples, and a brief in agents/state/briefs/ has a report of
+            the same name in agents/state/reports/ plus a verify record (an agents/state/overlord.md "Recently closed" row for that id
+            with a non-empty "Attestations verified" cell, or a `Verified:` line in the report); judgment: that the row is yours.
+  expansion (experimental, opt-in) agents/seats.conf, plugin/hooks/check-seats.sh ends `0 failed`, `agents/bin/handoff answered <file>`
+            prints `answered` for a handoff; judgment: two real tabs open at once. When none of the Expansion files are present it says so.
+  hive      the newest unattended `tick` row of agents/state/costs.tsv is under a day before --now (without --now, before the real
+            clock). Run `agents/bin/ceiling` too: it prints a headroom line and exits 0.
+
+--now takes an ISO date or datetime so a fixture can pin the clock; a naive value takes the offset of the ledger row. No environment
+variable carries the clock, on purpose. The repo is --repo, else $AGENTS_REPO, else the repo this script sits in.
+"""
+import csv, datetime, os, re, subprocess, sys
+from pathlib import Path
+
+STAGES = ("hatchery", "lair", "expansion", "hive")
+PASS, FAIL, JUDGE = "pass", "fail", "your judgment"
+
+
+class Stage:
+    def __init__(self, name):
+        self.name, self.lines, self.read, self.unavailable = name, [], [], []
+
+    def add(self, kind, text):
+        self.lines.append((kind, text))
+
+    def saw(self, *paths):
+        for p in paths:
+            if p not in self.read:
+                self.read.append(p)
+
+    def headline(self):
+        fails = [t for k, t in self.lines if k == FAIL]
+        if fails:
+            return "%s: missing %s" % (self.name, "; ".join(fails)), 1
+        if self.unavailable:
+            return "%s: your judgment (%s)" % (self.name, "; ".join(self.unavailable)), 3
+        return "%s: ok" % self.name, 0
+
+    def render(self):
+        head, code = self.headline()
+        out = [head] + ["  %s: %s" % (k, t) for k, t in self.lines]
+        out.append("  read: " + (", ".join(self.read) if self.read else "(nothing)"))
+        return out, code
+
+
+def rel(repo, p):
+    try:
+        return str(Path(p).relative_to(repo))
+    except ValueError:
+        return str(p)
+
+
+def plugin_hook(repo, name):
+    cands = [repo / "plugin/hooks" / name]
+    if os.environ.get("CLAUDE_PLUGIN_ROOT"):
+        cands.append(Path(os.environ["CLAUDE_PLUGIN_ROOT"]) / "hooks" / name)
+    for c in cands:
+        if c.is_file():
+            return c
+    return None
+
+
+def run_failed_count(cmd, cwd):
+    """Run a gate check; return (ok, detail). ok only when it exits 0 and its last `N failed` count is 0."""
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError) as e:
+        return False, "could not run (%s)" % type(e).__name__
+    text = (p.stdout or "") + (p.stderr or "")
+    counts = re.findall(r"(\d+)\s+failed", text)
+    if p.returncode != 0 or not counts or int(counts[-1]) != 0:
+        return False, "exit %d, %s" % (p.returncode, ("%s failed" % counts[-1]) if counts else "no `N failed` line")
+    return True, "0 failed"
+
+
+def check_hatchery(repo):
+    s = Stage("hatchery")
+    gates = plugin_hook(repo, "check-gates.sh")
+    if gates:
+        s.saw(rel(repo, gates))
+        ok, detail = run_failed_count(["bash", str(gates)], repo)
+        s.add(PASS if ok else FAIL, "check-gates.sh: %s" % detail if ok else "the gate check does not end `0 failed` (%s)" % detail)
+    else:
+        s.add(JUDGE, "plugin/hooks/check-gates.sh was not found here; run it where the plugin is installed and look for `0 failed`")
+        s.unavailable.append("check-gates.sh not found")
+    rd = repo / "agents/state/reports"
+    s.saw("agents/state/reports/")
+    reports = sorted(p.name for p in rd.glob("*.md")) if rd.is_dir() else []
+    if reports:
+        s.add(PASS, "agents/state/reports/ holds %d report(s), newest by name: %s" % (len(reports), reports[-1]))
+    else:
+        s.add(FAIL, "no report in agents/state/reports/")
+    s.add(JUDGE, "that you re-ran a report's claims and they held")
+    return s
+
+
+def decision_rows(text):
+    m = re.search(r"^##\s+Decision log\s*$(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    rows = []
+    for l in (m.group(1) if m else "").splitlines():
+        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        if l.strip().startswith("|") and len(cells) >= 5 and re.fullmatch(r"\d+", cells[0]):
+            rows.append(cells)
+    return rows
+
+
+def closed_ids(text):
+    """ids of 'Recently closed' rows whose 'Attestations verified' cell is non-empty."""
+    m = re.search(r"^##\s+Recently closed\s*$(.*?)(?=^##\s|\Z)", text, re.S | re.M)
+    out = set()
+    for l in (m.group(1) if m else "").splitlines():
+        cells = [c.strip() for c in l.strip().strip("|").split("|")]
+        if l.strip().startswith("|") and len(cells) >= 3 and cells[0] and cells[0] != "Id" and not set(cells[0]) <= set("-: ") and cells[2]:
+            out.add(cells[0].strip("`"))
+    return out
+
+
+def check_lair(repo):
+    s = Stage("lair")
+    road = repo / "roadmap/ROADMAP.md"
+    s.saw("roadmap/ROADMAP.md")
+    try:
+        rows = decision_rows(road.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        rows = []
+    own = [r for r in rows if "(example)" not in r[1].lower() and r[-1].lower().startswith("yes")]
+    if own:
+        s.add(PASS, "roadmap/ROADMAP.md has %d LOCKED decision row(s) beyond the seed (first: #%s)" % (len(own), own[0][0]))
+    else:
+        s.add(FAIL, "a LOCKED decision row beyond the seed examples in roadmap/ROADMAP.md")
+    s.saw("agents/state/briefs/", "agents/state/reports/", "agents/state/overlord.md")
+    briefs = repo / "agents/state/briefs"
+    reports = repo / "agents/state/reports"
+    try:
+        closed = closed_ids((repo / "agents/state/overlord.md").read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        closed = set()
+    good, half = [], []
+    for b in sorted(briefs.glob("*.md")) if briefs.is_dir() else []:
+        if b.name.upper() == "README.MD" or b.name.startswith("."):
+            continue
+        rp = reports / b.name
+        if not rp.is_file():
+            half.append("%s has no report" % b.stem)
+            continue
+        try:
+            rtext = rp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            half.append("%s report unreadable" % b.stem)
+            continue
+        if b.stem in closed or re.search(r"(?im)^[\s>*#-]*\**\s*(verified|verify record)\b", rtext):
+            good.append(b.stem)
+        else:
+            half.append("%s has a report but no verify record" % b.stem)
+    if good:
+        s.add(PASS, "brief with a matching report and a verify record: %s" % good[0])
+    else:
+        s.add(FAIL, "a brief in agents/state/briefs/ with a report of the same name and a verify record%s" % (" (%s)" % "; ".join(half[:3]) if half else ""))
+    s.add(JUDGE, "that the decision row is yours")
+    return s
+
+
+def check_expansion(repo):
+    s = Stage("expansion")
+    conf = repo / "agents/seats.conf"
+    handoff = repo / "agents/bin/handoff"
+    check = plugin_hook(repo, "check-seats.sh")
+    s.saw("agents/seats.conf", "agents/bin/handoff", "plugin/hooks/check-seats.sh")
+    if not conf.exists() and not handoff.is_file() and not check:
+        s.add(JUDGE, "the Expansion files are not present (agents/seats.conf, agents/bin/handoff, plugin/hooks/check-seats.sh); Expansion is opt-in and off")
+        s.unavailable.append("the Expansion files are not present")
+        return s
+    if conf.is_file():
+        s.add(PASS, "agents/seats.conf exists (the switch is on)")
+    else:
+        s.add(FAIL, "agents/seats.conf (the switch)")
+    if check:
+        ok, detail = run_failed_count(["bash", str(check)], repo)
+        s.add(PASS if ok else FAIL, "check-seats.sh: %s" % detail if ok else "check-seats.sh does not end `0 failed` (%s)" % detail)
+    else:
+        s.add(JUDGE, "plugin/hooks/check-seats.sh was not found here")
+        s.unavailable.append("check-seats.sh not found")
+    if handoff.is_file():
+        hd = repo / "agents/state/handoffs"
+        files = sorted(hd.glob("*.md")) if hd.is_dir() else []
+        env = dict(os.environ, AGENTS_REPO=str(repo))
+        hit = None
+        for f in files[-20:]:
+            try:
+                p = subprocess.run([str(handoff), "answered", str(f)], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if p.returncode == 0 and p.stdout.strip().splitlines()[-1:] == ["answered"]:
+                hit = f.name
+                break
+        s.add(PASS if hit else FAIL, "`handoff answered` prints `answered` for %s" % hit if hit else "a handoff that `agents/bin/handoff answered <file>` reports as `answered`")
+    else:
+        s.add(JUDGE, "agents/bin/handoff was not found here")
+        s.unavailable.append("handoff not found")
+    s.add(JUDGE, "two real tabs open at once (needs the desktop app)")
+    return s
+
+
+def parse_ts(v):
+    v = v.strip()
+    if v.endswith("Z"):
+        v = v[:-1] + "+00:00"
+    return datetime.datetime.fromisoformat(v)
+
+
+def check_hive(repo, now):
+    s = Stage("hive")
+    led = repo / "agents/state/costs.tsv"
+    s.saw("agents/state/costs.tsv")
+    last = None
+    try:
+        with open(led, newline="", encoding="utf-8") as fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                if r.get("origin") == "unattended" and (r.get("id") or "").startswith("tick"):
+                    try:
+                        t = parse_ts(r.get("ts") or "")
+                    except ValueError:
+                        continue
+                    if last is None or (t.replace(tzinfo=None) if t.tzinfo is None else t.astimezone(datetime.timezone.utc).replace(tzinfo=None)) >= last[0]:
+                        last = ((t.replace(tzinfo=None) if t.tzinfo is None else t.astimezone(datetime.timezone.utc).replace(tzinfo=None)), t)
+    except OSError:
+        pass
+    if last is None:
+        s.add(FAIL, "a tick run: no unattended `tick` row in agents/state/costs.tsv")
+        return s
+    t = last[1]
+    if now is None:
+        n = datetime.datetime.now(datetime.timezone.utc).astimezone()
+    else:
+        n = parse_ts(now)
+    if t.tzinfo is not None and n.tzinfo is None:
+        n = n.replace(tzinfo=t.tzinfo)
+    if t.tzinfo is None and n.tzinfo is not None:
+        t = t.replace(tzinfo=n.tzinfo)
+    age = (n - t).total_seconds()
+    if age < 0:
+        s.add(FAIL, "a sane ledger: the newest tick row (%s) is after the clock (%s)" % (t.isoformat(), n.isoformat()))
+    elif age < 86400:
+        s.add(PASS, "the tick's last run (%s) is %.1f hours before %s" % (t.isoformat(), age / 3600, n.isoformat()))
+    else:
+        s.add(FAIL, "a tick run in the last day: the newest (%s) is %.1f hours before %s" % (t.isoformat(), age / 3600, n.isoformat()))
+    s.add(JUDGE, "run agents/bin/ceiling too: it must print a headroom line and exit 0")
+    return s
+
+
+def main(argv):
+    stage, now, repo = None, None, None
+    it = iter(argv)
+    for a in it:
+        if a == "--now":
+            now = next(it)
+            parse_ts(now)
+        elif a == "--repo":
+            repo = Path(next(it))
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        elif a in STAGES and stage is None:
+            stage = a
+        else:
+            raise ValueError("unknown argument %s" % a)
+    repo = (repo or Path(os.environ.get("AGENTS_REPO") or Path(__file__).resolve().parent.parent.parent)).resolve()
+    fns = {"hatchery": check_hatchery, "lair": check_lair, "expansion": check_expansion, "hive": lambda r: check_hive(r, now)}
+    names = [stage] if stage else list(STAGES)
+    worst, any_missing = 0, False
+    for n in names:
+        out, code = fns[n](repo).render()
+        print("\n".join(out))
+        any_missing |= code == 1
+        worst = code
+    return (1 if any_missing else 0) if not stage else worst
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException as e:
+        print("stage-check: error (%s: %s)" % (type(e).__name__, e), file=sys.stderr)
+        sys.exit(2)

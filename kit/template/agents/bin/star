@@ -1,0 +1,106 @@
+#!/usr/bin/env bash
+# star - the star file: which session holds a role right now. Expansion stage (opt-in, experimental).
+#   star <ADJ|MIND|COORD|STRAT|JOB> "<session id>" "<title>" [--expect <token>]
+#       write agents/state/sessions/star-<ROLE> = <id> TAB <title> TAB <caller's CLI session id> TAB <gen>
+#       <id> is the id the session tool gave the new session; field 3 is the CALLER's own CLI session id, read from the process tree
+#       (agents/lib/role.sh sid) - never typed. No session resolves = exit 4 and nothing is written. <gen> = the previous gen + 1 (1 if absent).
+#       --expect makes it a compare-and-swap: write only if the star is still what the caller read. <token> is `<id>#<gen>`, a bare `<id>`
+#       (field 1 only) or `-` (only if there is no star). A mismatch exits 3, writes nothing and prints `mismatch <current token>`.
+#   star --token <ROLE>   print the star's token `<field 1>#<field 4>` (`-` when there is none); needs no session
+#   star --clear <ROLE>   remove the star only when its field 3 is the caller's own session id (else exit 1, nothing removed)
+# An empty field 3 means "not live" to every reader. A seat (a session scoped by the role guard) may touch only its own role's star.
+# Every read-compare-write runs under `flock agents/state/sessions/.star-<ROLE>.lock` (agents/bin/rotate takes the same lock).
+# Exit: 0 done | 1 refused | 2 usage or AGENTS_REPO missing | 3 mismatch | 4 no session resolves.
+# Needs AGENTS_REPO. Env (tests, with HATCHERY_TEST=1 only): HATCHERY_STATE, HATCHERY_SESSIONS_DIR, HATCHERY_LOCK_WAIT.
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=../lib/role.sh
+. "$HERE/../lib/role.sh"
+roles='ADJ|MIND|COORD|STRAT|JOB'
+need_repo star
+sd="$AGENTS_REPO/agents/state/sessions"
+usage() { echo "usage: star <$roles> \"<session id>\" \"<title>\" [--expect <id>#<gen>|<id>|-]  |  star --token <ROLE>  |  star --clear <ROLE>" >&2; exit 2; }
+isrole() { case "${1:-}" in ADJ|MIND|COORD|STRAT|JOB) return 0 ;; *) return 1 ;; esac; }
+die() { echo "star: $*" >&2; exit "${2:-1}"; }
+nosession() { echo "star: $DEGRADE_MSG" >&2; command -v jq >/dev/null 2>&1 || echo "star: (jq is not installed, and the session lookup needs it)" >&2; exit 4; }
+
+safe_dirs() {   # never follow a symlinked state dir
+  [ ! -L "$AGENTS_REPO/agents" ] && [ ! -L "$AGENTS_REPO/agents/state" ] && [ ! -L "$sd" ] || die "agents/state or agents/state/sessions is a symlink - refusing"
+}
+lock() {
+  local w=10
+  [ "${HATCHERY_TEST:-}" = 1 ] && [[ ${HATCHERY_LOCK_WAIT:-} =~ ^[0-9]+$ ]] && w=$HATCHERY_LOCK_WAIT
+  mkdir -p "$sd"
+  if command -v flock >/dev/null 2>&1; then
+    exec 7>>"$sd/.star-$1.lock"
+    flock -w "$w" 7 || die "star-$1 lock busy for $w s - nothing done"
+  else
+    echo "star: flock is not installed - writing without the lock" >&2
+  fi
+}
+token() {   # <ROLE>
+  local f="$sd/star-$1" g
+  if [ -L "$f" ]; then die "star-$1 is a symlink - refusing"; fi
+  if [ -s "$f" ]; then
+    g=$(head -n1 "$f" | cut -sf4 | grep -E '^[0-9]{1,9}$' || true)
+    printf '%s#%s\n' "$(head -n1 "$f" | cut -f1)" "${g:-0}"
+  else echo -; fi
+}
+own_seat() {   # a seated session may touch only its own role's star; an undecidable session may touch none
+  local r; r="$(agent_role)"
+  case "$r" in
+    unroled) ;;
+    coordinator) [ "$1" = COORD ] || die "refused: this session is the coordinator seat; it may touch star-COORD only" ;;
+    strategist)  [ "$1" = STRAT ] || die "refused: this session is the strategist seat; it may touch star-STRAT only" ;;
+    *) die "refused: cannot tell which seat this session holds (agents/seats.conf, the registry entry or the role file is unreadable or disagrees)" ;;
+  esac
+}
+
+case "${1:-}" in
+  --token)
+    isrole "${2:-}" && [ $# -eq 2 ] || usage
+    safe_dirs; token "$2"; exit 0 ;;
+  --clear)
+    isrole "${2:-}" && [ $# -eq 2 ] || usage
+    sid="$(agent_sid)"; [ -n "$sid" ] || nosession
+    own_seat "$2"; safe_dirs
+    f="$sd/star-$2"
+    lock "$2"
+    [ -e "$f" ] || { echo "star-$2 not present"; exit 0; }
+    [ ! -L "$f" ] || die "star-$2 is a symlink - refusing"
+    [ "$(head -n1 "$f" | cut -sf3)" = "$sid" ] || die "star-$2 belongs to another session (field 3 is not this session) - not cleared"
+    rm -f "$f"; echo "star-$2 cleared"; exit 0 ;;
+  -*) usage ;;
+esac
+
+isrole "${1:-}" || usage
+[ $# -ge 3 ] || usage
+role=$1; id=$2; title=$3
+expect=""
+if [ $# -gt 3 ]; then
+  [ $# -eq 5 ] && [ "$4" = --expect ] && [ -n "$5" ] || die "the only option after <title> is --expect <token>" 2
+  expect=$5
+fi
+[[ $id =~ ^[A-Za-z0-9._-]{1,100}$ ]] || die "the session id must be 1 to 100 characters of letters, digits, . _ -" 2
+[ -n "$title" ] && [ "${#title}" -le 200 ] || die "the title must be 1 to 200 characters" 2
+case "$title" in *[[:cntrl:]]*) die "control characters (tabs, newlines) are not allowed in the title" 2 ;; esac
+if [ -n "$expect" ] && [ "$expect" != - ] && ! [[ $expect =~ ^[A-Za-z0-9._-]{1,100}(#[0-9]{1,9})?$ ]]; then die "--expect takes <id>#<gen>, <id> or -" 2; fi
+
+sid="$(agent_sid)"; [ -n "$sid" ] || nosession
+own_seat "$role"; safe_dirs
+f="$sd/star-$role"
+lock "$role"
+cur=$(token "$role")
+if [ -n "$expect" ]; then
+  case "$expect" in
+    -|*'#'*) want=$expect ;;
+    *) if [ "$cur" = - ]; then want="$expect#"; else want="$expect#${cur#*#}"; fi ;;   # a bare <id> compares field 1 only
+  esac
+  [ "$cur" = "$want" ] || { echo "mismatch $cur"; echo "star: star-$role is $cur, not $expect - nothing written (re-read it once and retry; then stop and report)" >&2; exit 3; }
+fi
+gen=0; [ "$cur" = - ] || gen=${cur##*#}
+tmp="$f.tmp.$$"
+trap 'rm -f "$tmp"' EXIT
+( umask 077; printf '%s\t%s\t%s\t%s\n' "$id" "$title" "$sid" "$((gen + 1))" > "$tmp" )
+mv -f "$tmp" "$f"
+echo "star-$role written ($id#$((gen + 1)))"

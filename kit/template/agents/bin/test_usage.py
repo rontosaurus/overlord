@@ -5,6 +5,10 @@ import json, os, shutil, subprocess, sys, tempfile, unittest
 USAGE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "usage")
 
 
+def user_line(sid, text):
+    return json.dumps({"type": "user", "sessionId": sid, "message": {"role": "user", "content": text}}) + "\n"
+
+
 def line(day, sid, mid, model, out):
     return json.dumps({"type": "assistant", "timestamp": day + "T10:00:00Z", "sessionId": sid, "version": "9.9",
                        "message": {"id": mid, "model": model, "usage": {
@@ -57,6 +61,31 @@ class UsageTests(unittest.TestCase):
         out = self.run_usage("session", "s1").stdout
         self.assertIn("1 subagents", out)
         self.assertIn("not a bill", out)
+
+    def test_job_label_from_first_user_turn(self):
+        cfg = os.path.join(self.d, "cfg", "projects", "-w-main")
+        open(os.path.join(cfg, "j1.jsonl"), "w").write(user_line("j1", "Read agents/prompts/job.md and follow it.\nBrief: x") + line("1999-12-31", "j1", "j-m1", "claude-sonnet-5", 10))
+        open(os.path.join(cfg, "n1.jsonl"), "w").write(user_line("n1", "hello") + line("1999-12-31", "n1", "n-m1", "claude-sonnet-5", 10)
+                                                      + user_line("n1", "Read agents/prompts/job.md and follow it"))  # only the FIRST user turn counts
+        self.run_usage("scan")
+        rows = [l.split("\t") for l in open(os.path.join(self.d, "state", "usage.tsv")).read().splitlines()[1:]]
+        role = {x[1]: x[4] for x in rows}
+        self.assertEqual(role["j1"], "job")
+        self.assertEqual(role["n1"], "interactive")
+        self.assertEqual(role["s2"], "interactive")
+
+    def test_job_subagent_and_overseer_precedence(self):
+        cfg = os.path.join(self.d, "cfg", "projects")
+        os.makedirs(os.path.join(cfg, "-w-main", "j2", "subagents"))
+        open(os.path.join(cfg, "-w-main", "j2.jsonl"), "w").write(user_line("j2", [{"type": "text", "text": "Read agents/prompts/job.md and follow it"}]) + line("1999-12-31", "j2", "j2-m", "claude-sonnet-5", 10))
+        open(os.path.join(cfg, "-w-main", "j2", "subagents", "agent-b.jsonl"), "w").write(line("1999-12-31", "j2", "b1", "claude-haiku-4-5", 5))
+        open(os.path.join(cfg, "-w-wt-10-site", "s1.jsonl"), "a").write("")   # an overseer project is never relabelled job
+        self.run_usage("scan")
+        rows = [l.split("\t") for l in open(os.path.join(self.d, "state", "usage.tsv")).read().splitlines()[1:]]
+        roles = {(x[1], x[2]): x[4] for x in rows}
+        self.assertEqual(roles[("j2", "main")], "job")
+        self.assertEqual(roles[("j2", "agent-b")], "job/subagent")
+        self.assertEqual(roles[("s1", "main")], "overseer")
 
     def test_price_override_file(self):
         os.makedirs(os.path.join(self.d, "state"), exist_ok=True)

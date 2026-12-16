@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """rehydrate — the overlord's wake view of agents/state/overlord.md. Zero model tokens, <= 6000 bytes, stdlib only.
 
-  rehydrate [--state DIR] [--file overlord.md] [--budget 6000]
+  rehydrate [--state DIR] [--file overlord.md] [--budget 6000] [--now ISO]
 
 Prints: the Last wake line; alarms; Open initiatives (`id · status`, status cut at 300 chars); open Ask-the-owner rows
 (`#N · opened · what cut at 200 · staged where`); the first 8 Watching bullets cut at 200; and a closing
 `(N more; read agents/state/overlord.md)`. If the view would exceed the budget the cuts shrink (initiative status
 first, then asks, then watching count) — the budget wins, the "N more" line says what was dropped.
 Tables are read by header name (Id / Status / Go ...), so extra columns are fine.
+
+A `NEXT` line follows the initiatives: the bullets of next.md (now, on deck, week) on one line, 90 chars each.
+--now ISO is a test clock (ISO date or datetime; naive = the timezone in strategist.json, else UTC): the STALE window
+becomes `--since=<now-14d> --until=<now>` and the same value is passed to `strategist alarms`. Without it, the real clock.
 
 Alarms:
   OVER CAP <file> <bytes>   a file over its `size_caps` entry in agents/state/ceiling.json (fix: archive-state --apply)
@@ -17,7 +21,7 @@ Alarms:
                 — a row that only says MERGED/DONE with nothing to do belongs in Recently closed. Best effort.
   PRIORITIES/NEXT STALE · WEEKLY CHECK-IN DUE · SPEC DEAD/STALE/ORPHAN   from `agents/bin/strategist alarms` (live state only)
   STALE <id>    an initiative row whose line was neither added nor removed in the last 14 days of the file's git history
-                (one `git log -p -U0 --since=14.days`; skipped silently outside a git work tree).
+                (one `git log -p -U0` over the 14 days before now; skipped silently outside a git work tree).
 """
 import glob, json, os, re, subprocess, sys
 import datetime as dt
@@ -73,10 +77,26 @@ def first_key(d, *names):
     return ""
 
 
-def touched_lines(path, days=14):
-    """Set of row-id prefixes added/removed in the last `days` days of the file's history; None if not available."""
+def parse_now(v):
+    """--now value -> aware datetime. Naive = the strategist.json timezone (UTC when absent or unknown). Raises ValueError."""
+    n = dt.datetime.fromisoformat(v)
+    if n.tzinfo: return n
+    tz = dt.timezone.utc
     try:
-        r = subprocess.run(["git", "-C", str(path.parent), "log", "-p", "-U0", f"--since={days}.days", "--format=", "--", path.name],
+        from zoneinfo import ZoneInfo
+        name = json.loads((SELF / "agents/state/strategist.json").read_text()).get("timezone") or "UTC"
+        tz = ZoneInfo(name)
+    except Exception:
+        pass
+    return n.replace(tzinfo=tz)
+
+
+def touched_lines(path, now=None, days=14):
+    """Set of row-id prefixes added/removed in the `days` days before `now` (default: the real clock) of the file's history; None if not available."""
+    try:
+        n = now or dt.datetime.now(dt.timezone.utc)
+        since, until = (n - dt.timedelta(days=days)).isoformat(), n.isoformat()
+        r = subprocess.run(["git", "-C", str(path.parent), "log", "-p", "-U0", f"--since={since}", f"--until={until}", "--format=", "--", path.name],
                            capture_output=True, text=True, timeout=5)
         if r.returncode != 0: return None
         return {m.group(1).strip() for m in re.finditer(r"^[+-]\|\s*([^|]+?)\s*\|", r.stdout, re.M)}
@@ -104,16 +124,25 @@ def caps_alarms():
     return out, cfg
 
 
-def strategist_alarms(state):
+def strategist_alarms(state, now_arg=None):
     """The strategist's alarms (PRIORITIES/NEXT STALE, WEEKLY CHECK-IN DUE, SPEC DEAD/STALE/ORPHAN): one best-effort call,
     only for the live state dir (a --state fixture gets none). Never raises."""
     try:
         exe = SELF / "agents/bin/strategist"
         if Path(state).resolve() != (SELF / "agents/state").resolve() or not os.access(exe, os.X_OK): return []
-        r = subprocess.run([str(exe), "alarms", "--repo", str(SELF)], capture_output=True, text=True, timeout=8)
+        r = subprocess.run([str(exe), "--repo", str(SELF)] + (["--now", now_arg] if now_arg else []) + ["alarms"], capture_output=True, text=True, timeout=8)
         return [l for l in r.stdout.splitlines() if l.strip()] if r.returncode == 0 else []
     except Exception:
         return []
+
+
+def next_line(state):
+    """next.md's bullets (now, on deck, week) on ONE line, 90 chars each. '' when the file is absent. Never raises."""
+    try:
+        ls = [l[2:].strip() for l in (Path(state) / "next.md").read_text(encoding="utf-8", errors="replace").split("\n") if l.startswith("- ")]
+    except OSError:
+        return ""
+    return " | ".join(cut(l, 90) for l in ls[:3])
 
 
 def build(args):
@@ -122,6 +151,8 @@ def build(args):
     path = state / opt("--file", "overlord.md")
     text = path.read_text(encoding="utf-8")
     budget = int(opt("--budget", 6000))
+    now_arg = opt("--now", None)
+    now = parse_now(now_arg) if now_arg else None
     secs = sections(text)
     wake = next((l for l in text.split("\n") if l.startswith("Last wake:")), None)
     if wake is None:
@@ -134,13 +165,14 @@ def build(args):
         if l.startswith("- "): watch.append(l[2:])
     alarms, cfg = caps_alarms()
     if len(inits) > cfg.get("wip_initiatives", 5) or len(asks) > cfg.get("ask_backpressure", 4): alarms.append(f"WIP {len(inits)} initiatives / {len(asks)} asks")
-    touched = touched_lines(path)
+    touched = touched_lines(path, now)
     orphans, stale = [], []
     for c, _ in inits:
         iid = re.sub(r"[*`]", "", c["id"]).strip()
         if not NEXT.search(first_key(c, "status")): orphans.append(iid)
         if touched is not None and iid not in touched: stale.append(iid)
-    alarms += strategist_alarms(state)
+    alarms += strategist_alarms(state, now_arg)
+    nxt = next_line(state)
     if orphans: alarms.append("ORPHAN " + ", ".join(orphans))
     if stale: alarms.append("STALE " + ", ".join(stale))
 
@@ -150,6 +182,7 @@ def build(args):
             o += ["ALARMS"] + ["  " + cut(a, 380) for a in alarms] + [""]
         o.append(f"OPEN INITIATIVES ({len(inits)})")
         o += [f"  {cut(c['id'], 40)} · {cut(first_key(c, 'status'), ic)}" for c, _ in inits]
+        if nxt: o += [f"NEXT  {nxt}"]
         o += ["", f"OPEN ASKS ({len(asks)})"]
         o += [f"  #{c['#']} · {cut(first_key(c, 'opened', 'asked'), 20)} · {cut(first_key(c, 'action', 'what'), ac)} · {cut(first_key(c, 'staged'), 60)}" for c, _ in asks]
         o += ["", f"WATCHING (first {min(wn, len(watch))} of {len(watch)})"]

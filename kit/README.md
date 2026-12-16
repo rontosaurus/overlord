@@ -37,12 +37,35 @@ tools.
 - **Workers, scouts, researchers, verifiers** — the hands and eyes: a worker makes changes, a scout
   reads, a researcher looks things up, a verifier re-runs checks. With the specialists, that is nine
   subagent personas in `plugin/agents/`; the overlord and overmind are skills, not subagents.
+- **Expansion roles (optional, experimental).** A coordinator, a strategist and one-off job sessions that exist only at the Expansion stage
+  (see Stages); they are described in `template/agents/SEATS.md` and are off unless you turn them on.
 - **Overmind** — reviews the framework itself (`/hatchery:overmind`, or bare `/overmind`), a little
   like a retrospective: what went wrong, which rule was missing, what to change. Run with you, never
   on its own.
 
 The personas read `roadmap/home-setup.md` and `CLAUDE.md` as their local facts, so what they check
 follows what you told the overlord you have.
+
+## Stages
+
+**A stage is reached, not installed; every stage runs while you are in a session except Hive.** **Hatchery**: the kit is set up, the
+gates are on, the first small task came back with a report you checked. Check: `bash plugin/hooks/check-gates.sh` ends `0 failed`; and
+(human judgment) `agents/state/reports/` holds a report whose claims you re-ran. **Lair**: a roadmap with decisions, work going out as
+briefs and returning as verified reports. Check: `agents/bin/stage-check lair` prints `lair: ok` (a locked decision row beyond the seed,
+and a brief with a matching report and verify record); that the row is yours is human judgment. **Expansion** (**experimental**): the stage where the one attended role expands into several seats. The attended role (the overlord, here called the adjutant) splits, so a read-only coordinator, a strategist and
+one-off job sessions work beside you, joined by handoffs and asks. Needs the desktop app's session tools (with a working folder) and
+`agents/seats.conf`. Check: `bash plugin/hooks/check-seats.sh` ends `0 failed`, and `agents/bin/handoff answered <file>` prints
+`answered`; two real tabs open at once is human judgment. **Hive**: the scheduled loop is on under a ceiling. Check:
+`agents/bin/ceiling` prints a headroom line and exits 0, and `agents/bin/stage-check hive --now <ISO>` prints `hive: ok` (the tick's
+last run is under a day before `--now`; without `--now`, before today).
+
+No command is renamed: `/hatchery:overlord` works at every stage. Expansion is optional, off unless you create `agents/seats.conf`, and **fixture-tested only**: it
+has never yet run under a real seated session. `agents/SEATS.md` (in your repo) is its whole description.
+
+`agents/bin/stage-check [hatchery|lair|expansion|hive] [--now <ISO>]` runs the scripted half of each check. It prints one headline per stage,
+`<stage>: ok` (exit 0), `<stage>: missing <what>` (exit 1) or `<stage>: your judgment (<why>)` (exit 3, for a check that could not run
+here), then one line per check (`pass:`, `fail:` or `your judgment:`) and a `read:` line naming the files it looked at. With no stage
+it prints all four. A check only a person can make is printed as `your judgment:` and never counted as a pass.
 
 ## Gates: two lists and one merge gate
 
@@ -90,11 +113,12 @@ dollars, a top-model design review costs $5-15. Claude Code needs a paid Claude 
 
 Paths here and in `WALKTHROUGH.md` are relative to this `kit/` folder.
 
-- `plugin/` — the Claude Code plugin: the two skills, the nine personas and the hook scripts.
+- `plugin/` — the Claude Code plugin: the skills (overlord, overmind, and the Expansion stage's adjutant), the nine personas and the hook scripts.
 - `template/` — the repo skeleton you copy: `CLAUDE.md` (the rules), `roadmap/` (a one-page roadmap,
   `home-setup.md`, `goals.md`), `agents/` (the routing table, the state files, the governor loop
-  `bin/tick` and `strategist`, `act`, `rehydrate`, `archive-state`, the board, and the session tools
-  `rotate`, `carry`, `usage`, `drift`). `template/agents/README.md` maps the folder.
+  `bin/tick` and `strategist`, `act`, `rehydrate`, `archive-state`, the board, the readouts `ceiling`, `pulse`
+  and `stage-check`, and the session tools `rotate`, `carry`, `usage`, `drift`). `template/agents/README.md` maps the folder;
+  `template/agents/SEATS.md` describes the optional, experimental Expansion stage.
 - `SETUP.md` — the guided first session (the top-level `CLAUDE.md` points Claude at it).
   `dropin/` — the settings lines it adds, merged next to yours, never over them.
 - `WALKTHROUGH.md` — your first hour after setup, what to do later, and how to turn it all off.
@@ -120,6 +144,10 @@ ships in **propose** mode (it writes what it would do and does none of it) until
 `tick_mode` in `state/ceiling.json`. The rules are `ROUTING.md` §7; the steps to schedule it are
 `WALKTHROUGH.md` § Later. Sessions **rotate** instead of growing: at the context-size notice,
 `prompts/rotation.md` writes a carry file that the next session's start hook prints.
+
+The optional **Expansion** stage (experimental) adds a role guard hook that is silent for every session that is not a seat; with no
+`agents/seats.conf` and no role-state folder on the machine it drains its input and exits 0. On a machine that has ever opened a
+seat it does more work than that, so it is not described as inert there. Nothing in Hatchery, Lair or Hive reads an Expansion file.
 
 ## Security
 

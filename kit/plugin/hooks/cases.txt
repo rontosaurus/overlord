@@ -895,3 +895,13 @@ shutdown>/dev/null
 systemctl poweroff>/dev/null
 ### overseer allow
 echo reboot>/dev/null
+
+# ---- seats.conf is a control file like guard.conf (H7) ---------------------------------------------------------------
+### interactive block:H7
+echo 'ROLES_DIR=/x' > agents/seats.conf
+### worker block:H7
+cp /tmp/x agents/seats.conf
+### overlord block:H7
+rm agents/seats.conf
+### interactive allow
+cat agents/seats.conf

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """archive-state — move settled rows out of agents/state/overlord.md into agents/state/archive/, byte for byte.
 
-  archive-state [--apply] [--notes] [--now YYYY-MM-DD] [--days N] [--state DIR]
+  archive-state [--apply] [--notes] [--now ISO] [--days N] [--state DIR]
 
 Dry run by default (prints what would move and the byte counts); --apply writes. Lossless: every moved byte is
 appended verbatim to an archive file (bytes removed == bytes appended, printed and checked before writing).
@@ -22,6 +22,7 @@ by header name (so extra columns are fine). Run it when `rehydrate` prints OVER 
   --notes: notes-to-overmind.md — the marker blocks above the LAST `<!-- overmind review … -->` line (the file's
       preamble stays)                                                    -> archive/notes-handled.md
 
+--now takes a date or a full ISO value; only the first 10 characters (the date) count, so one clock value can drive every tool.
 Dates without a year (MM-DD) take --now's year (the previous year if that would be in the future). The archive month
 is the month of the item's own date. Rows with no parseable date never move. Heuristics are deliberately dumb and
 conservative: anything ambiguous stays.
@@ -258,7 +259,7 @@ def main(argv):
     apply = "--apply" in argv; notes = "--notes" in argv
     def opt(name, default):
         return argv[argv.index(name) + 1] if name in argv else default
-    now = dt.date.fromisoformat(opt("--now", dt.date.today().isoformat()))
+    now = dt.date.fromisoformat(opt("--now", dt.date.today().isoformat())[:10])
     state = opt("--state", str(Path(os.environ.get("AGENTS_REPO") or Path(__file__).resolve().parents[2]) / "agents" / "state"))
     if "-h" in argv or "--help" in argv: print(__doc__); return 0
     return run(state, apply, notes, now, int(opt("--days", 14)))

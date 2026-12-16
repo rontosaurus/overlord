@@ -1,8 +1,9 @@
 # Role debrief - five questions at every overlord / overmind close-out
 
 Answer these as the last thing before you stop (before `agents/bin/usage session`, if you run it), into
-`agents/state/debriefs/<YYYY-MM-DD>-<role>-<first 8 of the session id>.md`; create the folder if it is not there.
-`<role>` is `overlord` or `overmind`; headless runs (a tick, a dispatched overseer) and one-off job sessions skip this.
+`agents/state/debriefs/<YYYY-MM-DD>-<role>-<first 8 characters of the CLI session id, never the local_ id>.md`;
+create the folder if it is not there. `<role>` is `overlord` or `overmind`; headless runs (a tick, a dispatched
+overseer) and one-off job sessions skip this.
 One to three sentences each, with the **why**; name the moment, the file, the message. "Nothing" is a fine answer when
 true; a padded answer is worse than a short one. Nobody grades these: the overmind reads them at each review to change
 the framework, not to score the session. Two debriefs naming the same friction, guess or unclear rule get an edit at

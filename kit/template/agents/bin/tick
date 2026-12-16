@@ -133,8 +133,9 @@ PY
 fi
 
 # the files that decide what this run may do must be exactly what is committed: refuse if any differs from HEAD
-if [ -z "$dry" ] && ! git diff --quiet HEAD -- agents/state/ceiling.json agents/bin agents/prompts agents/guard.conf 2>/dev/null; then
-  echo "tick: ceiling.json / agents/bin / agents/prompts / guard.conf differ from HEAD (or git failed) — commit your change yourself, then re-run — exit" >&2; exit 0
+if [ -z "$dry" ] && { ! git diff --quiet HEAD -- agents/state/ceiling.json agents/bin agents/prompts agents/guard.conf agents/seats.conf 2>/dev/null \
+     || [ -n "$(git status --porcelain -- agents/state/ceiling.json agents/bin agents/prompts agents/guard.conf agents/seats.conf 2>&1)" ]; }; then
+  echo "tick: ceiling.json / agents/bin / agents/prompts / guard.conf / seats.conf differ from HEAD (or git failed) — commit your change yourself, then re-run — exit" >&2; exit 0
 fi
 
 ts=$(date +%Y%m%d-%H%M)

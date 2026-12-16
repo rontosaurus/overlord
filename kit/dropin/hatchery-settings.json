@@ -27,6 +27,8 @@
       "Write(@REPODENY@/agents/state/ceiling.json)",
       "Edit(@REPODENY@/agents/guard.conf)",
       "Write(@REPODENY@/agents/guard.conf)",
+      "Edit(@REPODENY@/agents/seats.conf)",
+      "Write(@REPODENY@/agents/seats.conf)",
       "Edit(@REPODENY@/agents/estate.env)",
       "Write(@REPODENY@/agents/estate.env)",
       "Edit(@REPODENY@/agents/bin/**)",

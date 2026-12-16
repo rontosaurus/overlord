@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""seats - are the two live seats open? Expansion stage (opt-in, experimental). Stdlib only.
+
+  seats status [--json]   the switch, then one line per seat (coordinator, strategist). Read-only: it writes nothing.
+  seats init              owner-run: create the two role folders under ROLES_DIR and copy each seat's CLAUDE.md into it
+                          (from agents/seats/roles/<role>/CLAUDE.md in this repo); never overwrites a file that is there.
+
+The switch is the existence of agents/seats.conf (parsed, never sourced; the grammar is in agents/lib/role.sh and agents/seats.conf.example).
+`status` exit: 0 both seats open | 1 a seat needs opening (ABSENT or DEAD) | 2 nothing to open but a seat is PENDING |
+5 Expansion is off, agents/seats.conf is invalid, or jq is missing (the role guard needs jq) | 4 no session resolves (this stage needs the
+desktop app's session tools) | 2 also for usage errors and a missing AGENTS_REPO. `init` exits 0, 2 or 5 (the same switch rule).
+
+A seat is OPEN when its star (agents/state/sessions/star-COORD or star-STRAT: id, title, the starring session's CLI id, gen) names a session
+whose registry entry (agents/state/sessions/<cli id>.json, written by the session-start hook: session_id, cwd, pid) has a live pid, is
+registered from ROLES_DIR/<role>, and whose role file ($HATCHERY_STATE/roles/<cli id>) says the role guard has seen it (its claim line).
+  ABSENT   no star.
+  DEAD     the star names a session that is not running, is not registered from the role folder, or has no CLI id (field 3 empty = not live).
+  PENDING  a live registry entry under ROLES_DIR/<role> that no live star holds (no role file yet, or claimed but not starred yet): the
+           session is coming up - wait, never open a second one. A star naming a live in-folder session the guard has not claimed is PENDING too.
+For ABSENT and DEAD it prints the arguments for the session-start tool (working folder = ROLES_DIR/<role>); a tool that cannot set a working
+folder cannot open a seat. Registry and star text is untrusted: every id used in a path must match [A-Za-z0-9-]+ and text printed from
+them is filtered. Needs AGENTS_REPO. Test overrides (HATCHERY_TEST=1 only): HATCHERY_STATE, HATCHERY_SESSIONS_DIR.
+"""
+import datetime
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+
+DEGRADE = "this stage needs the desktop app's session tools; or use coordinate, which needs neither"
+SEATS = (("coordinator", "COORD"), ("strategist", "STRAT"))
+SID_RE = re.compile(r"[A-Za-z0-9-]+")
+LINE_RE = re.compile(r"(ROLES_DIR|SECRET_PATHS_EXTRA)='([^'\n]*)'")
+
+
+def test_mode():
+    return os.environ.get("HATCHERY_TEST") == "1"
+
+
+def repo():
+    r = os.environ.get("AGENTS_REPO", "")
+    if not r.startswith("/") or not os.path.isdir(r):
+        print("seats: AGENTS_REPO must be set to the absolute path of this repo (the kit's SETUP puts it in Claude Code's settings)", file=sys.stderr)
+        sys.exit(2)
+    return Path(os.path.realpath(r))
+
+
+def state_dir():
+    if test_mode() and os.environ.get("HATCHERY_STATE"):
+        return Path(os.environ["HATCHERY_STATE"])
+    home = os.environ.get("HOME", "")
+    return Path(home) / ".local/state/hatchery" if home else None
+
+
+def cli_dir():
+    if test_mode() and os.environ.get("HATCHERY_SESSIONS_DIR"):
+        return Path(os.environ["HATCHERY_SESSIONS_DIR"])
+    home = os.environ.get("HOME", "")
+    return Path(home) / ".claude/sessions" if home else None
+
+
+def cli_sid():
+    """The caller's CLI session id: the nearest ancestor pid with <pid>.json in the CLI sessions dir; '' when none (never invented)."""
+    d = cli_dir()
+    if d is None or not d.is_dir():
+        return ""
+    p = os.getpid()
+    for _ in range(40):
+        if p <= 1:
+            break
+        f = d / f"{p}.json"
+        try:
+            if f.is_file() and not f.is_symlink():
+                v = json.loads(f.read_text()).get("sessionId")
+                if isinstance(v, str) and SID_RE.fullmatch(v):
+                    return v
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            st = Path(f"/proc/{p}/stat").read_text()
+            p = int(st[st.rindex(")") + 2:].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return ""
+
+
+def load_conf(rt):
+    """('off', '', None) | ('invalid', why, None) | ('valid', '', roles_dir). The grammar is interface 8; role.sh gives the same answers."""
+    conf = rt / "agents" / "seats.conf"
+    if not os.path.lexists(conf):
+        return "off", "", None
+    try:
+        if conf.is_symlink() or not conf.is_file() or conf.stat().st_size > 65536:
+            return "invalid", "agents/seats.conf is not a readable file", None
+        text = conf.read_bytes().decode("utf-8", "surrogateescape")
+    except OSError:
+        return "invalid", "agents/seats.conf is not a readable file", None
+    if rt == Path("/"):
+        return "invalid", "the repo cannot be the filesystem root", None
+    if "\0" in text:
+        return "invalid", "agents/seats.conf holds a NUL byte", None
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    seen = {}
+    for line in lines:
+        if line == "" or line.startswith("#"):
+            continue
+        m = LINE_RE.fullmatch(line)
+        if not m:
+            return "invalid", "agents/seats.conf: a line is not KEY='value' (keys: ROLES_DIR, SECRET_PATHS_EXTRA)", None
+        if m.group(1) in seen:
+            return "invalid", f"agents/seats.conf: {m.group(1)} appears twice", None
+        seen[m.group(1)] = m.group(2)
+    if "ROLES_DIR" in seen:
+        val = seen["ROLES_DIR"]
+        if not val.startswith("/"):
+            return "invalid", "agents/seats.conf: ROLES_DIR must be an absolute path", None
+        rd = Path(os.path.realpath(val))
+        if rd == rt or rd == Path("/"):
+            return "invalid", "agents/seats.conf: ROLES_DIR must not equal or contain the repo", None
+        if rt in rd.parents:
+            return "invalid", "agents/seats.conf: ROLES_DIR must not sit inside the repo", None
+        if rd in rt.parents:
+            return "invalid", "agents/seats.conf: ROLES_DIR must not contain the repo", None
+    else:
+        rd = rt.parent / f"{rt.name}-roles"
+    return "valid", "", rd
+
+
+def under(p, base):
+    return p == base or base in p.parents
+
+
+def clean(x, n=40):
+    return re.sub(r"[^A-Za-z0-9._ :/-]", "?", str(x))[:n]
+
+
+def alive(pid):
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def read_json(path):
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 20000:
+            return None
+        d = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return d if isinstance(d, dict) else None
+
+
+def registry(rt, sid):
+    """The registry entry for a session id (agents/state/sessions/<sid>.json), only when its own session_id agrees."""
+    if not SID_RE.fullmatch(sid or ""):
+        return None
+    d = read_json(rt / "agents/state/sessions" / f"{sid}.json")
+    return d if d and d.get("session_id") == sid else None
+
+
+def star(rt, tag):
+    f = rt / "agents/state/sessions" / f"star-{tag}"
+    try:
+        if f.is_symlink() or not f.is_file():
+            return None
+        line = f.read_text()[:1000].split("\n")[0]
+    except (OSError, ValueError):
+        return None
+    parts = [x.strip() for x in line.split("\t")]
+    return parts if parts and parts[0] else None
+
+
+def role_file(sid):
+    sd = state_dir()
+    if sd is None or not SID_RE.fullmatch(sid or ""):
+        return None
+    f = sd / "roles" / sid
+    try:
+        if f.is_symlink() or not f.is_file():
+            return None
+        return f.read_text()[:40].split("\n")[0]
+    except OSError:
+        return None
+
+
+def pending(rt, rd, role):
+    """A live session registered from ROLES_DIR/<role> that no live star holds (no role file yet, or claimed but not starred yet): its id, else None.
+    Called only for an ABSENT or DEAD seat, so a session that is up in the folder is waited for, never doubled."""
+    base = Path(os.path.realpath(rd / role))
+    try:
+        entries = sorted((rt / "agents/state/sessions").glob("*.json"))
+    except OSError:
+        return None
+    for f in entries:
+        d = read_json(f)
+        if not d or not isinstance(d.get("session_id"), str) or not SID_RE.fullmatch(d["session_id"]) or d.get("session_id") + ".json" != f.name:
+            continue
+        cwd = d.get("cwd")
+        if not isinstance(cwd, str) or not cwd.startswith("/") or not alive(d.get("pid")):
+            continue
+        if under(Path(os.path.realpath(cwd)), base):
+            return d["session_id"]
+    return None
+
+
+def create_args(rd, role, tag, day, rt):
+    prompt = f'{role}, day {day}. Read {rt}/agents/prompts/{role}.md and follow its \\"Live session\\" section.'
+    return (f'create_session(cwd={rd}/{role}, title="* {tag} - {day}", prompt="{prompt}") '
+            "(use start_session with the same arguments where create_session does not exist; the tool must accept a working folder, "
+            "or it cannot open a seat - use coordinate instead; the prompt's first line names the model to pick)")
+
+
+def seat(rt, rd, role, tag, day):
+    out = {"role": role, "state": "ABSENT", "sid": "", "claimed": "", "why": "", "open_it": create_args(rd, role, tag, day, rt)}
+    f = star(rt, tag)
+    if f is not None:
+        cli = f[2] if len(f) > 2 else ""
+        out["sid"] = clean(cli or f[0], 8) if not cli or SID_RE.fullmatch(cli) else "?"
+        rec = registry(rt, cli) if cli else None
+        if not cli:
+            out.update(state="DEAD", why=f"star-{tag} has no CLI session id (field 3 empty = not live)")
+        elif not SID_RE.fullmatch(cli):
+            out.update(state="DEAD", why=f"star-{tag} field 3 is not a session id")
+        elif rec is None:
+            out.update(state="DEAD", why=f"star-{tag} names {out['sid']} but no registry entry carries that session")
+        elif not alive(rec.get("pid")):
+            out.update(state="DEAD", why=f"star-{tag} names {out['sid']} but its process is gone")
+        elif not isinstance(rec.get("cwd"), str) or not rec["cwd"].startswith("/") or \
+                not under(Path(os.path.realpath(rec["cwd"])), Path(os.path.realpath(rd / role))):
+            out.update(state="DEAD", why=f"star-{tag} names {out['sid']} but it was not started in the {role} folder")
+        elif role_file(cli) != role:
+            out.update(state="PENDING", why=f"{out['sid']} is up but the role guard has not claimed it yet")
+        else:
+            try:
+                mt = datetime.datetime.fromtimestamp((state_dir() / "roles" / cli).stat().st_mtime).strftime("%H:%M")
+            except (OSError, AttributeError, TypeError):
+                mt = "?"
+            out.update(state="open", claimed=mt)
+    if out["state"] in ("ABSENT", "DEAD"):
+        sid = pending(rt, rd, role)
+        if sid:
+            out.update(state="PENDING", sid=clean(sid, 8), why=f"{clean(sid, 8)} is up in the {role} folder, not claimed or not starred yet")
+    return out
+
+
+def line(s):
+    if s["state"] == "PENDING":
+        return f"{s['role']}: PENDING ({s['why']}) - wait, do not open a second one"
+    if s["state"] == "open":
+        return f"{s['role']}: open - sid {s['sid']} - claimed {s['claimed']}"
+    if s["state"] == "DEAD":
+        return f"{s['role']}: DEAD - {s['why']} - open it: {s['open_it']}"
+    return f"{s['role']}: ABSENT - open it: {s['open_it']}"
+
+
+def gate(rt, need_jq=True):
+    """The switch, as a status line and an exit code; (None, None, rd) when Expansion is on and usable."""
+    st, why, rd = load_conf(rt)
+    if st == "off":
+        return "seats: off (agents/seats.conf is absent; copy agents/seats.conf.example there to turn Expansion on)", 5, None
+    if st == "invalid":
+        return f"seats: {why}", 5, None
+    if need_jq and shutil.which("jq") is None:
+        return "seats: jq is not installed - the role guard denies every session until it is, or until agents/seats.conf is removed", 5, None
+    return None, None, rd
+
+
+def status(rt, as_json):
+    if not cli_sid():
+        print(DEGRADE, file=sys.stderr)
+        return 4
+    msg, rc, rd = gate(rt)
+    if msg:
+        print(msg)
+        return rc
+    day = datetime.date.today().isoformat()
+    seats = [seat(rt, rd, r, t, day) for r, t in SEATS]
+    if as_json:
+        print(json.dumps(seats, ensure_ascii=False, indent=1))
+    else:
+        print("\n".join(line(s) for s in seats))
+    adj = star(rt, "ADJ")
+    if adj is None or len(adj) < 3 or not adj[2].strip():
+        print("seats: warning - star-ADJ is " + ("missing" if adj is None else "present but has an empty field 3") +
+              ": a seat has no session to message the adjutant (it falls back to debriefs/ files and note-to-overmind); the adjutant stars itself on its first turn",
+              file=sys.stderr)
+    st = {s["state"] for s in seats}
+    return 0 if st == {"open"} else 1 if st & {"ABSENT", "DEAD"} else 2
+
+
+def init(rt):
+    msg, rc, rd = gate(rt, need_jq=False)   # init needs the switch on and a valid conf, not jq
+    if msg:
+        print(msg)
+        return rc
+    made = 0
+    for role, _ in SEATS:
+        src = rt / "agents/seats/roles" / role / "CLAUDE.md"
+        dst_dir = rd / role
+        if not src.is_file() or src.is_symlink():
+            print(f"seats: {src.relative_to(rt)} is missing - nothing copied for {role}", file=sys.stderr)
+            return 1
+        if dst_dir.is_symlink():
+            print(f"seats: {dst_dir} is a symlink - refusing", file=sys.stderr)
+            return 1
+        dst_dir.mkdir(parents=True, exist_ok=True, mode=0o755)
+        dst = dst_dir / "CLAUDE.md"
+        if os.path.lexists(dst):
+            print(f"seats: {dst} exists - left as it is")
+            continue
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(src.read_bytes())
+        print(f"seats: created {dst}")
+        made += 1
+    print(f"seats: roles folder {rd} ready ({made} file(s) created)")
+    return 0
+
+
+def main(argv):
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__)
+        return 0
+    if argv[:1] == ["status"] and all(a == "--json" for a in argv[1:]) and len(argv) <= 2:
+        return status(repo(), "--json" in argv[1:])
+    if argv == ["init"]:
+        return init(repo())
+    print("usage: seats status [--json] | seats init", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

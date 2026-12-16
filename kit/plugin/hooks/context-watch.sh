@@ -38,7 +38,8 @@ sid="$(printf '%s' "$in" | jq -r '.session_id // empty' 2>/dev/null)"
 [ -n "$tp" ] && [ -f "$tp" ] && [ -n "$sid" ] || exit 0
 case "$sid" in *[!A-Za-z0-9-]*) exit 0 ;; esac
 
-last="$(tac "$tp" 2>/dev/null | grep -m1 '"type":"assistant".*"usage"' | jq -c 'select(.isSidechain != true)' 2>/dev/null)"
+# newest main-chain assistant line with usage, chosen by parsed JSON (key order in a line is not fixed) over the last 400 usage lines
+last="$(tac "$tp" 2>/dev/null | grep '"usage"' | head -400 | jq -cR 'fromjson? | select(.type == "assistant" and .isSidechain != true and (.message.usage | type) == "object")' 2>/dev/null | head -1)"
 [ -n "$last" ] || exit 0
 ctx=$(printf '%s' "$last" | jq '.message.usage | (.input_tokens//0)+(.cache_read_input_tokens//0)+(.cache_creation_input_tokens//0)' 2>/dev/null)
 case "$ctx" in ''|*[!0-9]*) exit 0 ;; esac

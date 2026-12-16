@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""ceiling: the unattended ceiling as a status readout. Stdlib only.
+
+  ceiling [--json] [--now ISO]
+
+Reads agents/state/ceiling.json (daily_usd, daily_turns) and today's rows of agents/state/costs.tsv, and prints what is left.
+Only rows whose origin column is `unattended` count against the ceiling; every other row is reported on a second, informational
+line (attended work is not limited). Exit 0 = headroom, exit 1 = spent.
+
+It FAILS CLOSED: a missing, unreadable or corrupt ceiling.json, a cap that is missing, not a number, not finite or not positive,
+a malformed ledger row, an unknown argument, or any other error prints `ceiling: error (...)` on stderr and exits 1. A missing
+costs.tsv is not an error: nothing has run yet, so nothing is spent.
+
+  --json     print one JSON object (date, usd_used, usd_ceiling, turns_used, turns_ceiling, spent, attended_*) instead of two lines
+  --now ISO  a date or datetime (the first 10 characters are the day) so a fixture can pin the clock. The real check uses the
+             real date; there is no environment variable for the clock, on purpose.
+
+The repo is $AGENTS_REPO, or the repo this script sits in. The tick runs the same arithmetic before every run; this tool is the
+read-only view of it. The owner edits ceiling.json; no agent does.
+"""
+import csv, datetime, json, math, os, sys
+from pathlib import Path
+
+
+def fail(msg):
+    print("ceiling: error (%s): reads as SPENT" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def day_of(value):
+    return datetime.date.fromisoformat(value[:10]).isoformat()
+
+
+def cap(c, key):
+    v = c.get(key)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("%s is missing or not a number" % key)
+    v = float(v)
+    if not math.isfinite(v) or v <= 0:
+        raise ValueError("%s is not a finite positive number" % key)
+    return v
+
+
+def num(v):
+    if v in (None, "", "null"):
+        return 0.0
+    x = float(v)
+    if not math.isfinite(x) or x < 0:
+        raise ValueError("a ledger number is negative or not finite")
+    return x
+
+
+def main(argv):
+    as_json, now = False, None
+    it = iter(argv)
+    for a in it:
+        if a == "--json":
+            as_json = True
+        elif a == "--now":
+            now = next(it)
+        elif a in ("-h", "--help"):
+            print(__doc__)
+            return 0
+        else:
+            raise ValueError("unknown argument %s" % a)
+    today = day_of(now) if now is not None else datetime.date.today().isoformat()
+    repo = Path(os.environ.get("AGENTS_REPO") or Path(__file__).resolve().parent.parent.parent)
+    cj, ledger = repo / "agents/state/ceiling.json", repo / "agents/state/costs.tsv"
+    try:
+        c = json.loads(cj.read_text(encoding="utf-8"))
+    except OSError:
+        raise ValueError("%s is missing or unreadable; no unattended run may start without it" % cj)
+    if not isinstance(c, dict):
+        raise ValueError("ceiling.json is not an object")
+    cu, ct = cap(c, "daily_usd"), cap(c, "daily_turns")
+    uu = ut = au = at = 0.0
+    ar = 0
+    try:
+        fh = open(ledger, newline="", encoding="utf-8")
+    except FileNotFoundError:
+        fh = None
+    if fh is not None:
+        with fh:
+            for r in csv.DictReader(fh, delimiter="\t"):
+                ts = r.get("ts") or ""
+                if day_of(ts) != today:
+                    continue
+                cost, turns = num(r.get("cost_usd")), num(r.get("turns"))
+                if r.get("origin") == "unattended":
+                    uu += cost
+                    ut += turns
+                else:
+                    au += cost
+                    ar += 1
+                    at += turns
+    spent = uu >= cu or ut >= ct
+    if as_json:
+        print(json.dumps({"date": today, "usd_used": round(uu, 4), "usd_ceiling": cu, "turns_used": int(ut), "turns_ceiling": ct,
+                          "spent": spent, "attended_usd": round(au, 4), "attended_runs": ar, "attended_turns": int(at)}))
+    else:
+        print("unattended ceiling %s: $%.2f of $%g, %d of %g turns, %s" % (today, uu, cu, ut, ct, "SPENT" if spent else "headroom"))
+        print("attended today: $%.2f, %d runs, %d turns (no limit)" % (au, ar, at))
+    return 1 if spent else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except SystemExit:
+        raise
+    except BaseException as e:  # any error at all reads as spent
+        fail("%s: %s" % (type(e).__name__, e) if str(e) else type(e).__name__)

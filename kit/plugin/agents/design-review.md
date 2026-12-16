@@ -38,3 +38,7 @@ Return:
 ```
 Be direct: take a position, rank the risks, never issue imperatives about the owner's money, time or
 priorities.
+
+**Model fallback.** If your model is refused for usage limits, the caller reruns this review on the next model down and
+logs `agents/bin/drift model-fallback <id> "<why>"`. The rerun is the review, not a waiver; say in the verdict which
+model ran it.

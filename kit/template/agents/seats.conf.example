@@ -1,0 +1,23 @@
+# Expansion (experimental). Copy this file to agents/seats.conf to turn the Expansion stage on. The EXISTENCE of agents/seats.conf is
+# the switch: with the file absent the role guard stays out of the way (see SEATS.md for what "absent" means on a machine that
+# has already opened a seat). It is your file: the tick, the plugin's guard-bash H7 rule and the settings deny rules all keep
+# agents away from it. An agent never edits it.
+#
+# Format: one KEY='value' per line, single quotes required, blank lines and whole-line # comments allowed. The file is PARSED,
+# never sourced: no variables, no command substitution, no spaces around =, no trailing comments, no repeated keys, no other keys.
+# An unreadable or invalid file does NOT turn the guard off: it denies every session until you fix or remove it. An EMPTY file is
+# valid and means "all defaults".
+#
+# AGENTS_REPO must also be set (in your user settings; the plugin's merge-settings step writes it). A role-folder session's own
+# project directory is the role folder, so the guard cannot find this repo without it.
+
+# ROLES_DIR - where the two role folders live: <ROLES_DIR>/coordinator and <ROLES_DIR>/strategist. A session started in one of them
+# IS that seat (decided by the folder the session registered at its start, never by anything typed). Must be an absolute path and
+# must not equal, contain or sit inside this repository. Default (key absent): a sibling of the repository,
+# <parent of the repo>/<repo folder name>-roles.
+#ROLES_DIR='/path/outside/the/repo/seats'
+
+# SECRET_PATHS_EXTRA - extra places a seat may never read, joined with | . An absolute path blocks that folder or file; any other
+# entry blocks every path that contains it as text. These add to the built-in set (.ssh .gnupg .aws .kube .config .claude .netrc
+# .git-credentials, .env-shaped names, shell histories, /etc/ssh, /etc/shadow, /proc).
+#SECRET_PATHS_EXTRA='/srv/vault|/srv/backups'

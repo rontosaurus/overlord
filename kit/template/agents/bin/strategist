@@ -3,14 +3,19 @@
 subcommand is <= 5 s; the only file it ever writes is agents/state/arc.md (`arc --write`) — nothing else.
 
   strategist [--repo PATH] [--now ISO] arc [--write]   per-spec table (status · owner · initiatives · last moved · alarms)
-  strategist [--repo PATH] [--now ISO] lint            shapes of arc/priorities/next/threads; one line per violation, exit 1
+  strategist [--repo PATH] [--now ISO] lint [--apply-check BRIEF [--base REV]]
+                                                       shapes of arc/priorities/next/threads; one line per violation, exit 1.
+                                                       --apply-check: exit 1 when BRIEF differs from `git show REV:BRIEF` (REV default
+                                                       HEAD) anywhere outside its `## Decided` section
   strategist [--repo PATH] [--now ISO] alarms          one line per alarm, exit 0 always (rehydrate prints these)
+  strategist [--repo PATH] [--now ISO] direction [--weeks N]   open work vs roadmap/goals.md (read-only): what serves each goal,
+                                                       goals nothing serves, open rows tied to no goal
 
 --repo is the state root (default: $AGENTS_REPO, else the clone this script lives in); --now is a test clock (ISO, in the
 configured timezone when naive). Config: agents/state/strategist.json (timezone, weekly_first, weekly_dow, weekly_hour, outside).
 Specs are roadmap/specs/NN-name.md with a `Status:` line near the top and a `## Log` section of dated bullets.
 Alarms: SPEC DEAD (no dated Log line and no activity.tsv row naming the spec for 30 d) · SPEC STALE (Status: line
-unchanged in git for 14 d, ONE `git log -p` call) · SPEC ORPHAN (an open overlord.md row / Watching bullet on the spec with
+unchanged in git for 14 d, ONE `git log -p` call over the window `now-14d .. now`, so --now moves it) · SPEC ORPHAN (an open overlord.md row / Watching bullet on the spec with
 no owner word and no next-step word — rehydrate's NEXT regex) · PRIORITIES STALE <n>d (5) · NEXT STALE <n>d (3) ·
 WEEKLY CHECK-IN DUE <date> (the latest weekly hour on/after strategist.json "weekly_first" has no filled `## Decided` in
 brief/<date>-weekly.md; empty weekly_first = off).
@@ -227,9 +232,11 @@ def activity_rows(repo, since):
     return out
 
 
-def status_changes(repo, days):
-    """{spec file basename} whose Status: line was added/removed in the last `days` days — ONE git call. None => no git."""
-    out = git(repo, "log", "-p", "-U0", f"--since={days}.days", "--format=", "--", "roadmap/specs/", timeout=5)
+def status_changes(repo, days, now):
+    """{spec file basename} whose Status: line was added/removed in the `days` days before `now`: ONE git call. None => no git.
+    The window is explicit (--since=<now-days> --until=<now>) so a test clock moves it; without --now, `now` is the real clock."""
+    since, until = (now - dt.timedelta(days=days)).isoformat(), now.isoformat()
+    out = git(repo, "log", "-p", "-U0", "--since=" + since, "--until=" + until, "--format=", "--", "roadmap/specs/", timeout=5)
     if out is None:
         return None
     changed, cur = set(), None
@@ -248,7 +255,7 @@ def build_arc(repo, now):
     open_rows, watching = overlord_rows(repo)
     since_dead = now - dt.timedelta(days=DEAD_DAYS)
     acts = activity_rows(repo, since_dead)
-    changed = status_changes(repo, STALE_DAYS)
+    changed = status_changes(repo, STALE_DAYS, now)
     rows = []
     for f in spec_files(repo):
         fn = os.path.basename(f)
@@ -367,6 +374,8 @@ def lint_table(name, ls, cols, v, check_row):
 
 
 def cmd_lint(a):
+    if a.apply_check:
+        return cmd_apply_check(a)
     repo, v = Path(a.repo), []
     st = repo / "agents/state"
     stamp = re.compile(r"^(updated|re-ranked) (never|\d{4}-\d{2}-\d{2} \d{2}:\d{2} [A-Za-z0-9+:-]+)\s*$")  # "never" = the template, not yet written
@@ -498,6 +507,86 @@ def cmd_alarms(a):
     return 0
 
 
+# ---------- direction ----------
+DIRECTION_WEEKS = 3
+
+
+def direction(repo, now, weeks=DIRECTION_WEEKS):
+    """-> (goals, nogoal): goals = [(G<n>, short, serving [..], last_named_day|None)]; nogoal = open row ids no priority row ties to a goal."""
+    repo = Path(repo)
+    goals = []
+    for l in (read(repo / "roadmap/goals.md") or "").split("\n"):
+        c = split_row(l) if l.startswith("|") else []
+        if len(c) >= 2 and re.fullmatch(r"G\d+", plain(c[0])):
+            goals.append((plain(c[0]), cut(plain(c[1]), 48)))
+    pri = []
+    t = table(list(enumerate((read(repo / "agents/state/priorities.md") or "").split("\n"), 1)))
+    if t:
+        pri = [dict(zip(t[1], c)) for _, c in t[2] if len(c) == len(t[1])]
+    opens = [i for i, _, _ in overlord_rows(repo)[0] if i]
+    serving, tied = {g: [] for g, _ in goals}, set()
+    for p in pri:
+        gs = set(re.findall(r"\bG\d+\b", plain(p.get("why", ""))))
+        blob = plain(p.get("what", "")) + " " + plain(p.get("source", ""))
+        ids = [i for i in opens if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(i), blob)]
+        for g in gs & set(serving):
+            serving[g].append("#" + plain(p.get("#", "?")) + ("(" + ",".join(ids) + ")" if ids else ""))
+        if gs:
+            tied.update(ids)
+    last, day = {}, None
+    since, until = (now - dt.timedelta(weeks=weeks)).isoformat(), now.isoformat()
+    out = git(repo, "log", "-p", "-U0", "--since=" + since, "--until=" + until, "--format=@@C %cs", "--", "agents/state/priorities.md", timeout=5)
+    for l in (out or "").split("\n"):
+        if l.startswith("@@C "):
+            day = l[4:].strip()
+        elif day and l.startswith("+") and not l.startswith("+++"):
+            for g in re.findall(r"\bG\d+\b", l):
+                last.setdefault(g, day)
+    return [(g, s, serving[g], last.get(g)) for g, s in goals], [i for i in opens if i not in tied]
+
+
+def cmd_direction(a):
+    goals, nogoal = direction(a.repo, now_local(a), a.weeks)
+    for g, s, sv, last in goals:
+        print("%s · %s · %s" % (g, s, "serving: " + " ".join(sv) if sv else "serving: none" + (" now (last named %s)" % last if last else " for >=%dw" % a.weeks)))
+    print("no goal: %s" % (", ".join(nogoal) or "-"))
+    return 0
+
+
+# ---------- lint --apply-check ----------
+def decided_split(text):
+    """The text with the body of its `## Decided` section removed (the heading stays: deleting it is an edit outside the section)."""
+    out, skip = [], False
+    for l in text.split("\n"):
+        if l.startswith("## "):
+            skip = l[3:].strip().lower().startswith("decided")
+            if skip:
+                out.append(l)
+                continue
+        if not skip:
+            out.append(l)
+    return out
+
+
+def cmd_apply_check(a):
+    p = Path(a.apply_check)
+    if not p.is_absolute():
+        p = Path(a.repo) / p
+    cur = read(p)
+    if cur is None:
+        print("apply-check: no file at %s" % p)
+        return 1
+    rel = os.path.relpath(p, a.repo)
+    old = git(a.repo, "show", "%s:%s" % (a.base or "HEAD", rel))
+    if old is None:
+        print("apply-check: cannot read %s:%s from git" % (a.base or "HEAD", rel))
+        return 1
+    if decided_split(old) != decided_split(cur):
+        print("apply-check: %s changed outside `## Decided`" % rel)
+        return 1
+    return 0
+
+
 def main():
     import argparse
     common = argparse.ArgumentParser(add_help=False)  # --repo/--now work before or after the subcommand
@@ -507,12 +596,16 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("arc", parents=[common])
     s.add_argument("--write", action="store_true")
-    sub.add_parser("lint", parents=[common])
+    s = sub.add_parser("lint", parents=[common])
+    s.add_argument("--apply-check", metavar="BRIEF")
+    s.add_argument("--base", metavar="REV")
     sub.add_parser("alarms", parents=[common])
+    s = sub.add_parser("direction", parents=[common], description="Open work against roadmap/goals.md: what serves each goal, goals nothing serves, rows tied to no goal. Read-only.")
+    s.add_argument("--weeks", type=int, default=DIRECTION_WEEKS)
     a = ap.parse_args()
     a.repo, a.now = getattr(a, "repo", str(SELF)), getattr(a, "now", None)
     set_tz(load_cfg(a.repo).get("timezone", "UTC"))
-    return {"arc": cmd_arc, "lint": cmd_lint, "alarms": cmd_alarms}[a.cmd](a)
+    return {"arc": cmd_arc, "lint": cmd_lint, "alarms": cmd_alarms, "direction": cmd_direction}[a.cmd](a)
 
 
 if __name__ == "__main__":

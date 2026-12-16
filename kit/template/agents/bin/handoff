@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# handoff - the adjutant's side of the file channel to the coordinator (Expansion stage, opt-in, experimental). The FILE is the channel; any
+# message is only a pointer. A handoff authorises nothing mechanically in this kit: nothing reads it as a permission.
+#   handoff new [--id <id|->] [--review design] [--ask <ask file>] --words <file|-> --what "<...>" --oob "<...>" <slug>
+#       numbers agents/state/handoffs/<date>-<n>-<slug>.md, writes the front matter (id, status, from, review, ask; from = field 1 of
+#       star-ADJ), commits that ONE file by path on MAIN_BRANCH (agents/estate.env, default main; no push), prints its path and a pointer
+#       line for the adjutant to send to the live coordinator (or says none is live). --words carries the owner's words verbatim.
+#       --ask names an ask file already in agents/state/asks/ (repo-relative); `handoff answered` follows that link.
+#   handoff close <file>     status: open -> closed, committed by path
+#   handoff list             open handoffs: path, id, ask (tab-delimited)
+#   handoff lint <file>...   exit 2 when the text names a target on the never-send list (H1_PATTERNS in agents/guard.conf; `-` reads stdin)
+#   handoff answered <file>  prints `answered` (exit 0) when the COMMITTED ask the handoff names has a `## View` whose first line is
+#                            `handoff: <this handoff's file name>`; else `not answered` (exit 1). No timestamp, no liveness check.
+# <file> and <ask> are repo-relative (resolved against AGENTS_REPO, never the current directory). `new` and `close` need a session and
+# refuse a seat (the coordinator and strategist never author what they act on); `list`, `lint` and `answered` need neither.
+# Exit: 0 ok | 1 refused or failed | 2 usage, AGENTS_REPO missing, or a lint hit | 4 no session resolves.
+# Needs AGENTS_REPO, python3, git, jq. Env (tests, with HATCHERY_TEST=1 only): HATCHERY_STATE, HATCHERY_SESSIONS_DIR.
+set -euo pipefail
+HERE="$(dirname "$(readlink -f "$0")")"
+# shellcheck source=../lib/role.sh
+. "$HERE/../lib/role.sh"
+need_repo handoff
+REPO=$AGENTS_REPO
+HD="$REPO/agents/state/handoffs"
+die() { echo "handoff: $*" >&2; exit "${2:-1}"; }
+hpy() { python3 -I "$HERE/../lib/handoff.py" "$@"; }
+nosession() { echo "handoff: $DEGRADE_MSG" >&2; command -v jq >/dev/null 2>&1 || echo "handoff: (jq is not installed, and the session lookup needs it)" >&2; exit 4; }
+frontval() { sed -n "s/^$2: *//p" "$1" | head -n1; }
+
+writer_checks() {   # a session, not a seat, on MAIN_BRANCH
+  local sid role
+  sid="$(agent_sid)"; [ -n "$sid" ] || nosession
+  role="$(agent_role)"
+  [ "$role" = unroled ] || die "refused: $role may not write handoffs (they are the adjutant's: a session cannot author what it acts on)"
+  [ ! -L "$REPO/agents" ] && [ ! -L "$REPO/agents/state" ] && [ ! -L "$HD" ] || die "agents/state or agents/state/handoffs is a symlink - refusing"
+  branch="$(hpy branch)" || exit 2
+  [ "$(git -C "$REPO" symbolic-ref --short -q HEAD 2>/dev/null || true)" = "$branch" ] || die "the repo is not on $branch (agents/estate.env MAIN_BRANCH); a handoff is committed there"
+}
+
+commit_path() {   # <rel> <message>: commit exactly that one path
+  git -C "$REPO" add -- "$1" >&2 && git -C "$REPO" commit -q -m "$2" -- "$1" >&2
+}
+
+cmd=${1:-}; [ $# -gt 0 ] && shift
+case "$cmd" in
+new)
+  sid="$(agent_sid)"; [ -n "$sid" ] || nosession
+  id=-; review=""; ask=""; words=""; what=""; oob=""; slug=""; have_words=0; have_what=0; have_oob=0
+  while [ $# -gt 0 ]; do case "$1" in
+    --id) [ $# -ge 2 ] || die "--id needs a value" 2; id=$2; shift 2 ;;
+    --review) [ $# -ge 2 ] || die "--review needs a value" 2; review=$2; shift 2 ;;
+    --ask) [ $# -ge 2 ] || die "--ask needs a value" 2; ask=$2; shift 2 ;;
+    --words) [ $# -ge 2 ] || die "--words needs a value" 2; words=$2; have_words=1; shift 2 ;;
+    --what) [ $# -ge 2 ] || die "--what needs a value" 2; what=$2; have_what=1; shift 2 ;;
+    --oob) [ $# -ge 2 ] || die "--oob needs a value" 2; oob=$2; have_oob=1; shift 2 ;;
+    -*) die "unknown option $1" 2 ;;
+    *) [ -z "$slug" ] || die "one slug only" 2; slug=$1; shift ;;
+  esac; done
+  [ "$have_words$have_what$have_oob" = 111 ] && [ -n "$what" ] && [ -n "$oob" ] && [ -n "$slug" ] || die 'usage: handoff new [--id <id|->] [--review design] [--ask <ask file>] --words <file|-> --what "..." --oob "..." <slug>' 2
+  [[ $slug =~ ^[a-z0-9][a-z0-9-]{0,60}$ ]] || die "slug must be lowercase letters, digits, hyphens (at most 61 characters)" 2
+  [ -z "$review" ] || [ "$review" = design ] || die "--review takes only: design" 2
+  [ "$id" = - ] || [[ $id =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,60}$ ]] || die "--id must be a plain identifier (letters, digits, . _ -), or -" 2
+  case "$what$oob" in *$'\n'---$'\n'*|---$'\n'*|*$'\n'---) die "text may not contain a bare --- line" 2 ;; esac
+  writer_checks
+  from=""; if [ -f "$REPO/agents/state/sessions/star-ADJ" ] && [ ! -L "$REPO/agents/state/sessions/star-ADJ" ]; then from=$(head -n1 "$REPO/agents/state/sessions/star-ADJ" | cut -f1); fi
+  [[ $from =~ ^[A-Za-z0-9._-]{1,100}$ ]] || die "no usable star-ADJ - nothing to put in from: (run: star ADJ <id> <title>)"
+  askrel=""; if [ -n "$ask" ]; then askrel="$(hpy ask-check "$ask")" || exit 2; fi
+  if [ "$words" = - ]; then wtxt=$(cat); else
+    [ -f "$words" ] && [ ! -L "$words" ] || die "words file not found (or a symlink): $words" 2
+    wtxt=$(cat -- "$words"); fi
+  [ -n "${wtxt//[[:space:]]/}" ] || die "the owner's words are empty - a handoff carries them verbatim" 2
+  rc=0; printf '%s\n%s\n%s\n' "$wtxt" "$what" "$oob" | hpy lint - >/dev/null || rc=$?
+  [ "$rc" = 0 ] || die "refused: the text names a target on the never-send list (agents/guard.conf); describe the person or channel without naming it" 2
+  mkdir -p "$HD"
+  today=$(date +%F)
+  n=$(ls "$HD" 2>/dev/null | sed -n "s/^$today-\([0-9]*\)-.*/\1/p" | sort -n | tail -n1); n=$(( ${n:-0} + 1 ))
+  body=$(printf -- '---\nid: %s\nstatus: open\nfrom: %s\n' "$id" "$from"
+         [ -z "$review" ] || printf 'review: %s\n' "$review"
+         [ -z "$askrel" ] || printf 'ask: %s\n' "$askrel"
+         printf -- "---\n## Owner's words\n%s\n\n## What\n%s\n\n## Out of bounds\n%s\n" "$wtxt" "$what" "$oob")
+  made=""
+  for _ in $(seq 1 25); do   # noclobber: two adjutants never share a number
+    f="$HD/$today-$n-$slug.md"
+    if ( set -C; printf '%s\n' "$body" > "$f" ) 2>/dev/null; then made=$f; break; fi
+    n=$((n + 1))
+  done
+  [ -n "$made" ] || die "could not create a handoff file (25 numbers taken?)"
+  rel="agents/state/handoffs/$(basename "$made")"
+  commit_path "$rel" "handoff: $(basename "$made")" || die "commit failed - $rel is written but NOT committed; no pointer to send"
+  echo "$rel"
+  cs="$REPO/agents/state/sessions/star-COORD"
+  if [ -f "$cs" ] && [ ! -L "$cs" ] && [ -n "$(head -n1 "$cs" | cut -sf3)" ]; then
+    ctitle=$(head -n1 "$cs" | cut -f2 | tr -d '[:cntrl:]'); cid=$(head -n1 "$cs" | cut -f1 | tr -d '[:cntrl:]')
+    echo "send to $ctitle ($cid): handoff ready: $rel"
+  else
+    echo "no coordinator live - the handoff is committed; open the day's coordinator (agents/bin/seats status) and send: handoff ready: $rel"
+    [ -z "$askrel" ] || echo "or run it headless: agents/bin/coordinate $askrel"
+  fi ;;
+close)
+  [ $# -eq 1 ] || die "usage: handoff close <file>" 2
+  sid="$(agent_sid)"; [ -n "$sid" ] || nosession
+  rel="$(hpy path-check "$1")" || exit 2
+  writer_checks
+  f="$REPO/$rel"
+  grep -q '^status: open$' "$f" || die "$rel is not open"
+  sed -i '0,/^status: open$/s//status: closed/' "$f"
+  commit_path "$rel" "handoff closed: $(basename "$rel" .md)" || die "commit failed - status changed in the working tree only"
+  echo "closed $rel" ;;
+list)
+  [ $# -eq 0 ] || die "usage: handoff list" 2
+  for f in "$HD"/*.md; do
+    [ -e "$f" ] && [ ! -L "$f" ] || continue
+    [ "$(frontval "$f" status)" = open ] && printf '%s\t%s\t%s\n' "agents/state/handoffs/$(basename "$f")" "$(frontval "$f" id)" "$(frontval "$f" ask)"
+  done
+  true ;;
+lint)
+  [ $# -gt 0 ] || die "usage: handoff lint <file>..." 2
+  hpy lint "$@" ;;
+answered)
+  [ $# -eq 1 ] || die "usage: handoff answered <file>" 2
+  hpy answered "$1" ;;
+*) die "usage: handoff new|close|list|lint|answered (see the header)" 2 ;;
+esac

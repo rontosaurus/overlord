@@ -169,6 +169,7 @@ One command sends pushes, and its target is hard-coded to the owner's own phone.
 carry the vocabulary: "asks" (something waits on you), "alerts" (something broke), "info" (the
 morning brief, quiet). A daily cap and a URL allow-list apply to the tap target. The hook refuses
 any other target (section 3). Could: a different channel mapping for a different device.
+The kit does not ship this command or a stub for it. The one hook point is the tick's `HATCHERY_NOTIFY_CMD` (set in the timer unit or cron line, outside the repo): point it at your own sender and keep its target your own device.
 
 ### Calendars and package tracking (Runs, plus Could)
 A self-hosted CalDAV server is the offline-tolerant tier: every synced client holds a full copy.

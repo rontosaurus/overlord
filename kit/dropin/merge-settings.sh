@@ -12,7 +12,7 @@
 # What it adds (from hatchery-settings.json next to this script), and the rules it keeps:
 #   - permission DENY rules (permissions.deny) that stop Claude Code's Edit/Write tools touching the files that
 #     govern the agent: your user settings, the plugin's hooks folder and ~/.claude/plugins, and in your repo
-#     agents/state/ceiling.json, agents/guard.conf, agents/estate.env, agents/bin, agents/senses.d,
+#     agents/state/ceiling.json, agents/guard.conf, agents/seats.conf, agents/estate.env, agents/bin, agents/senses.d,
 #     agents/prompts, agents/state/costs.tsv and .claude/, plus ~/.claude.json and ~/.config/systemd/. A deny rule holds in every permission mode, bypass included. It covers the
 #     editor tools ONLY: a shell command is covered by the Bash hook (gate H7: redirections, sed -i, cp/mv/tee/
 #     chmod... naming those paths), which is a pattern match, not a sandbox - it does not see a write made from

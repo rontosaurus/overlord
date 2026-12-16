@@ -20,7 +20,8 @@ A model's value may also be a list of such rows each with a "from": "YYYY-MM-DD"
 A model in no table is priced at 0 and marked 'unknown-model' in the ledger.
 
 Roles: a project directory matching $USAGE_OVERSEER_RE (default "-wt-<id>$", the worktree-per-initiative layout) is an
-overseer for initiative <id>; a project under /tmp is eval; anything else is interactive. A subagent adds "/subagent"
+overseer for initiative <id>; a project under /tmp is eval; a session whose first user turn contains
+"Read agents/prompts/job.md and follow it" is job; anything else is interactive. A subagent adds "/subagent"
 and takes its persona from its .meta.json agentType.
 Environment: AGENTS_REPO (repo root; default two levels above this script) · USAGE_STATE (state dir, for a fixture) ·
 CLAUDE_CONFIG_DIR (default ~/.claude). Python 3 standard library only.
@@ -93,6 +94,32 @@ def cost(prices, row, day=None):
     return c, basis
 
 
+_JOB_CACHE = {}
+
+
+def _is_job(main):
+    """True when the first user turn of transcript `main` is a job brief ("Read agents/prompts/job.md and follow it")."""
+    if main not in _JOB_CACHE:
+        hit = False
+        try:
+            with open(main, encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(ev, dict) or ev.get("type") != "user":
+                        continue
+                    c = (ev.get("message") or {}).get("content")
+                    text = c if isinstance(c, str) else " ".join(b.get("text", "") for b in c or [] if isinstance(b, dict))
+                    hit = "agents/prompts/job.md and follow it" in text[:400]
+                    break
+        except OSError:
+            pass
+        _JOB_CACHE[main] = hit
+    return _JOB_CACHE[main]
+
+
 def classify(path):
     rel = path.relative_to(PROJECTS)
     project = rel.parts[0]
@@ -112,7 +139,8 @@ def classify(path):
     elif project.startswith("-tmp-"):
         role, initiative = "eval", ""
     else:
-        role, initiative = "interactive", ""
+        main = PROJECTS / project / (rel.parts[1] + ".jsonl" if agent != "main" else rel.parts[-1])
+        role, initiative = ("job" if _is_job(main) else "interactive"), ""
     return project, agent, (role + "/subagent" if agent != "main" else role), initiative, persona
 
 

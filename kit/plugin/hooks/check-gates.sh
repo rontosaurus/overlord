@@ -112,6 +112,15 @@ case "$(cw "$tmp/big.jsonl" sess-big "")" in *"Context notice"*) ok "[H6] ~160k 
 [ -z "$(cw "$tmp/small.jsonl" sess-small "")" ] && ok "[H6] ~10k tokens -> silent" || bad "[H6] ~10k tokens -> silent"
 [ -z "$(cw "$tmp/big.jsonl" sess-ovs overseer)" ] && ok "[H6] AGENT_ROLE=overseer -> silent" || bad "[H6] AGENT_ROLE=overseer -> silent"
 [ -z "$(cw "$tmp/big.jsonl" '../../evil' "")" ] && [ ! -e "$tmp/agents/evil.ctx" ] && ok "[H6] bad session id -> silent" || bad "[H6] bad session id -> silent"
+# H6 transcript shape: `message` before `type`, a sidechain line, no usage line
+now="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+printf '%s\n' "{\"message\":{\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":160000,\"cache_creation_input_tokens\":0}},\"type\":\"assistant\",\"timestamp\":\"$now\"}" > "$tmp/msgfirst.jsonl"
+case "$(cw "$tmp/msgfirst.jsonl" sess-msgfirst "")" in *"Context notice"*) ok "[H6] message before type (~160k) -> notice" ;; *) bad "[H6] message before type -> notice" ;; esac
+{ printf '%s\n' "{\"type\":\"assistant\",\"timestamp\":\"$now\",\"message\":{\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":10000,\"cache_creation_input_tokens\":0}}}"
+  printf '%s\n' "{\"type\":\"assistant\",\"isSidechain\":true,\"timestamp\":\"$now\",\"message\":{\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":170000,\"cache_creation_input_tokens\":0}}}"; } > "$tmp/side.jsonl"
+[ -z "$(cw "$tmp/side.jsonl" sess-side "")" ] && ok "[H6] a sidechain line is ignored" || bad "[H6] a sidechain line is ignored"
+printf '%s\n' '{"type":"user","message":{"content":"hi"}}' '{"type":"assistant","message":{"content":"no usage here"}}' > "$tmp/nousage.jsonl"
+[ -z "$(cw "$tmp/nousage.jsonl" sess-nousage "")" ] && ok "[H6] no usage line -> silent" || bad "[H6] no usage line -> silent"
 
 # 6. no AGENTS_REPO: the session's project dir (CLAUDE_PROJECT_DIR) is the fallback
 printf "%s\n" "H1_PATTERNS='forbidden-target'" > "$tmp/agents/guard.conf"
@@ -156,6 +165,32 @@ rm -f "$tmp/agents/state"; rm -rf "$vic2" "$tmp/agents/bin/drift"
 o="$(printf '%s' "$askjson" | env -u AGENT_ROLE AGENT_EVAL=1 bash "$here/guard-bash.sh" 2>/dev/null)"
 printf '%s' "$o" | jq -e '.hookSpecificOutput | (.hookEventName=="PreToolUse" and .permissionDecision=="ask" and (.permissionDecisionReason|startswith("ASK by gate H4")))' >/dev/null 2>&1 \
   && ok "[ask] output is a PreToolUse permissionDecision=ask naming H4" || bad "[ask] output shape"
+
+# 9b. tick refuses to run over an uncommitted agents/seats.conf (the dirty-check list), and runs on once it is committed
+if command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+  tk="$tmp/tickrepo"; rm -rf "$tk"; mkdir -p "$tk/agents/state" "$tk/agents/bin" "$tk/agents/prompts" "$tk/hh"
+  cp "$here/../../template/agents/bin/tick" "$tk/agents/bin/tick" 2>/dev/null
+  echo '{"daily_usd":5,"daily_turns":100}' > "$tk/agents/state/ceiling.json"
+  printf 'x\n' > "$tk/agents/prompts/tick.md"; printf "ROLES_DIR='/x'\n" > "$tk/agents/seats.conf"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$tk/fakeclaude"; chmod +x "$tk/fakeclaude"
+  tg() { git -C "$tk" -c user.name=t -c user.email=t@example.invalid "$@" >/dev/null 2>&1; }
+  tickrun() { ( cd "$tk" && env -u AGENT_EVAL HOME="$tk/hh" AGENTS_REPO="$tk" HATCHERY_CLAUDE_BIN="$tk/fakeclaude" timeout 60 bash agents/bin/tick 2>&1 </dev/null ); }
+  tg init -q; tg add -A; tg commit -q -m base
+  printf "ROLES_DIR='/y'\n" > "$tk/agents/seats.conf"
+  case "$(tickrun)" in *"seats.conf differ from HEAD"*) ok "[tick] a modified agents/seats.conf stops the run" ;; *) bad "[tick] a modified agents/seats.conf stops the run" ;; esac
+  tg add agents/seats.conf; tg commit -q -m seats
+  case "$(tickrun)" in *"differ from HEAD"*) bad "[tick] a committed agents/seats.conf must not stop the run" ;; *) ok "[tick] a committed agents/seats.conf does not stop the run" ;; esac
+  printf 'H1_PATTERNS=x\n' > "$tk/agents/guard.conf"
+  case "$(tickrun)" in *"differ from HEAD"*) ok "[tick] a new untracked agents/guard.conf stops the run" ;; *) bad "[tick] a new untracked agents/guard.conf stops the run" ;; esac
+  rm -f "$tk/agents/guard.conf"
+  tg rm -q -f agents/seats.conf; tg commit -q -m unseat
+  case "$(tickrun)" in *"differ from HEAD"*) bad "[tick] no seats.conf in HEAD or tree must not stop the run" ;; *) ok "[tick] no seats.conf in HEAD or tree does not stop the run" ;; esac
+  printf "ROLES_DIR='/z'\n" > "$tk/agents/seats.conf"
+  case "$(tickrun)" in *"differ from HEAD"*) ok "[tick] a new untracked agents/seats.conf stops the run" ;; *) bad "[tick] a new untracked agents/seats.conf stops the run" ;; esac
+  rm -rf "$tk"
+else
+  echo "SKIP [tick] dirty-check (no git or python3 here)"
+fi
 
 # 10. SessionStart prints a fresh carry, skips a stale one, a symlinked one, and an unsafe role name
 echo 'SECRET_CLI=' > "$tmp/agents/estate.env"; rm -rf "$tmp/agents/state"; mkdir -p "$tmp/agents/state/carry"

@@ -52,6 +52,16 @@ is where irreversible things wait for you.
   (the title, what goes first, how many priority rows, alarms as one line or in full, the foot fields) are listed in
   `<kit>/mods/overlord-board/README.md`. A key the mod cannot use is ignored on its own and the rest still apply, and the mod
   reads the file again every minute, so you can change it while a session is open.
+- **Know which stage you are at.** A stage is reached, not installed (`README.md` § Stages). Each has a check you can run from your
+  repo: **Hatchery**, `bash <kit>/plugin/hooks/check-gates.sh` ends `0 failed`, and a report in `agents/state/reports/` whose claims
+  you re-ran yourself (your judgment). **Lair**, `agents/bin/stage-check lair` prints `lair: ok`: a locked row in the decision log
+  beyond the seed and a brief with a matching report and verify record (that the row is yours is your judgment). **Expansion**, optional
+  and experimental: `agents/SEATS.md` says what it is and what it needs; its check is `bash <kit>/plugin/hooks/check-seats.sh` ending
+  `0 failed` plus `agents/bin/handoff answered <file>` printing `answered`, and two real tabs open at once is your judgment. **Hive**,
+  once you schedule the tick: `agents/bin/ceiling` prints a headroom line and exits 0, and `agents/bin/stage-check hive` prints
+  `hive: ok`. `agents/bin/stage-check` with no argument prints all four.
+- **What keeps coming up.** `agents/bin/pulse` ranks recurring patterns in the drift log, the notes, the debriefs and the reports into
+  `agents/state/pulse.md`; read it before an overmind review.
 - **The overmind review** comes after the first month, not before. Run `/hatchery:overmind` and it
   reads what the framework did. Its procedure handles empty state: "nothing to review yet" is a fine
   result.

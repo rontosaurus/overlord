@@ -376,6 +376,17 @@ class ReviewTests(unittest.TestCase):
         quiet = self.repo({"overlord.md": OVERLORD, "notes-to-overmind.md": NOTES, "drift.log": drift_line(stamp(30), "hook-block:H4")})
         self.assertNotIn("guard deny", board.render_html(board.build(quiet, NOW)[0]))
 
+    def test_now_flag_moves_every_age(self):
+        d = self.repo({"overlord.md": OVERLORD})
+        ages = []
+        for now in ("1999-12-25T10:00:00", "1999-12-30T10:00:00"):
+            out = os.path.join(d, "out-" + now[:10])
+            r = subprocess.run([sys.executable, "-B", BOARD, "--repo", d, "--out", out, "--now", now], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cards = {c["id"]: c for c in read_json(os.path.join(out, "board.json"))["cards"] if c["col"] == "open"}
+            ages.append(cards["20-docs"]["age"])
+        self.assertEqual(ages, [5, 10])                    # opened 1999-12-20: five days later the same card is five days older
+
     def test_cli_json_carries_the_new_keys(self):
         d = self.repo({"overlord.md": OVERLORD, "notes-to-overmind.md": NOTES, "drift.log": drift_line(stamp(1), "hook-block:H4")})
         out = os.path.join(d, "out")

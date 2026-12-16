@@ -2,25 +2,78 @@
 # rotate - the file side of a clear-and-carry rotation (agents/prompts/rotation.md). bash + coreutils only.
 #
 #   rotate check <carry.md>
-#       validate a carry file: 2000-5000 bytes, a header line "role | date | why | session id", and the five
+#       validate a carry file (a relative path is taken from the repo root, $AGENTS_REPO, not the cwd; no ..): 2000-5000 bytes, a header line "role | date | why | session id", and the five
 #       sections. Exit 1 and say what is missing; exit 0 and one "ok" line otherwise.
 #   rotate record --role <role> --old <sid> --carry <path|-> --title "<closed title>" [--new <sid>]
 #                 [--kind rotate|done] [--star-title "<successor title>"]
 #       append the close row to agents/state/carry/closed.tsv (what `carry` audits) and, for kind rotate with
-#       --new, write agents/state/sessions/star-<role> = "<new sid><TAB><star-title>" (the star moves to the
-#       successor). Idempotent per (old sid, kind): a second call replaces its row. --carry is a path relative
-#       to the repo (agents/state/carry/<role>.md); "-" for a close with nothing to carry.
+#       --new, move agents/state/sessions/star-<ROLE> to the successor. Idempotent per (old sid, kind, role): a second
+#       call replaces its row. --carry is a path relative to the repo (agents/state/carry/<role>.md); "-" for a
+#       close with nothing to carry.
+#
+#   Role names map to star codes: overlord|adjutant -> ADJ, overmind -> MIND, coordinator -> COORD,
+#   strategist -> STRAT, job -> JOB (the codes themselves are accepted). The closed.tsv row carries the code.
+#
+#   The star is one line "id<TAB>title<TAB>cli-session-id<TAB>gen" (field 3 empty: rotate never knows the CLI id,
+#   the successor's first turn fills it; an empty field 3 means "not live" to every reader). It moves by
+#   compare-and-swap under `flock agents/state/sessions/.star-<ROLE>.lock`: only while field 1 is still --old, or
+#   while there is no star yet (the first rotation creates it). A star naming another session is left alone and
+#   the line says "NOT moved". gen = previous + 1 (1 when absent). Without flock (macOS) it writes unlocked and
+#   says so on stderr. For COORD and STRAT the closed.tsv row only: the successor writes its own star.
 #
 # State root: $ROTATE_STATE, else $AGENTS_REPO/agents/state. The session-tool calls (create / retitle / archive a
 # session) are the session's own tool calls in the procedure, not this script's - it works without them.
 set -u
 STATE="${ROTATE_STATE:-${AGENTS_REPO:?set AGENTS_REPO (or ROTATE_STATE)}/agents/state}"
 
-usage() { sed -n '2,15p' "$0"; exit 2; }
+usage() { sed -n '2,24p' "$0"; exit 2; }
 safe() { case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac; }   # role / session ids end up in file names
+
+starcode() {   # persona name or code -> star code; anything else safe passes through unchanged
+  case "$1" in
+    overlord|adjutant|ADJ) echo ADJ ;; overmind|MIND) echo MIND ;; coordinator|COORD) echo COORD ;;
+    strategist|STRAT) echo STRAT ;; job|JOB) echo JOB ;; *) echo "$1" ;;
+  esac
+}
+
+# move_star <ROLE> <old> <new> <title>: compare-and-swap; prints one status fragment. Called with the lock held (or no lock).
+move_star_locked() {
+  local code="$1" old="$2" new="$3" title="$4" f="$STATE/sessions/star-$1" line cur gen=0 tmp
+  if [ -f "$f" ]; then
+    line="$(head -1 "$f")"; cur="${line%%$'\t'*}"
+    gen="$(printf '%s' "$line" | awk -F'\t' '{print $4}')"
+  else cur=""; fi
+  case "$gen" in ''|*[!0-9]*) gen=0 ;; esac
+  if [ -n "$cur" ] && [ "$cur" != "$old" ]; then
+    echo "star-$code NOT moved: it names ${cur:0:8}, not ${old:0:8} (a newer session took it; the successor's first turn settles it)"; return 0
+  fi
+  tmp="$(mktemp "$STATE/sessions/.star-$code.tmp.XXXXXX")" || return 1
+  printf '%s\t%s\t\t%s\n' "$new" "$title" "$((gen + 1))" > "$tmp" && mv "$tmp" "$f" || { rm -f "$tmp"; return 1; }
+  echo "star-$code -> ${new:0:8}"
+}
+
+move_star() {
+  local code="$1" lk="$STATE/sessions/.star-$1.lock"
+  [ -L "$lk" ] && { echo "star-$code NOT moved: lock file is a symlink"; return 0; }
+  if command -v flock >/dev/null 2>&1; then
+    (
+      flock -w 10 9 || { echo "star-$code NOT moved: lock busy for 10 s (the successor's first turn writes it)"; exit 0; }
+      move_star_locked "$@"
+    ) 9>>"$lk"
+  else
+    echo "rotate record: flock not available, writing star-$code without the lock" >&2
+    move_star_locked "$@"
+  fi
+}
 
 check() {
   local p="${1:-}" n head s bad=""
+  case "$p" in   # a relative path is repo-relative (a seat runs outside the repo); it may not climb out
+    /*) ;;
+    ..|../*|*/..|*/../*) echo "rotate check: $p must stay inside the repo"; return 1 ;;
+    *) if [ -z "${AGENTS_REPO:-}" ] && [ -n "${ROTATE_STATE:-}" ]; then echo "rotate check: a relative path needs AGENTS_REPO (ROTATE_STATE alone does not name the repo); give an absolute path"; return 1; fi
+       p="${AGENTS_REPO:-$PWD}/$p" ;;
+  esac
   [ -f "$p" ] || { echo "rotate check: $p does not exist"; return 1; }
   n=$(wc -c < "$p" | tr -d ' ')
   { [ "$n" -ge 2000 ] && [ "$n" -le 5000 ]; } || bad="$bad; size $n B outside 2000-5000"
@@ -44,6 +97,7 @@ record() {
     esac; shift 2
   done
   [ -n "$role" ] && [ -n "$old" ] && [ -n "$carry" ] && [ -n "$title" ] || { echo "rotate record: --role --old --carry --title are required"; return 2; }
+  role="$(starcode "$role")"
   safe "$role" || { echo "rotate record: role must be letters, digits, - or _"; return 2; }
   safe "$old" || { echo "rotate record: --old must be a session id (letters, digits, -)"; return 2; }
   [ -z "$new" ] || safe "$new" || { echo "rotate record: --new must be a session id"; return 2; }
@@ -57,15 +111,18 @@ record() {
   ts="$(date -Is)"
   tmp="$(mktemp "$STATE/carry/.closed.XXXXXX")" || return 1
   printf 'ts\tkind\trole\tsession\tcarry_path\ttitle\n' > "$tmp"
-  [ -f "$f" ] && awk -F'\t' -v o="$old" -v k="$kind" 'NR>1 && !($4==o && $2==k)' "$f" >> "$tmp"
+  [ -f "$f" ] && awk -F'\t' -v o="$old" -v k="$kind" -v r="$role" 'NR>1 && !($4==o && $2==k && $3==r)' "$f" >> "$tmp"
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$kind" "$role" "$old" "$carry" "$title" >> "$tmp"
   mv "$tmp" "$f"
   local msg="rotate record: $kind row for ${old:0:8} in $f"
   if [ "$kind" = rotate ] && [ -n "$new" ]; then
-    mkdir -p "$STATE/sessions" || return 1
-    [ -L "$STATE/sessions/star-$role" ] && { echo "rotate record: star file is a symlink - refusing"; return 1; }
-    printf '%s\t%s\n' "$new" "$stitle" > "$STATE/sessions/star-$role"
-    msg="$msg; star-$role -> ${new:0:8}"
+    case "$role" in
+      COORD|STRAT) msg="$msg; star-$role left to the successor (its first turn writes it with field 3)" ;;
+      *)
+        mkdir -p "$STATE/sessions" || return 1
+        [ -L "$STATE/sessions/star-$role" ] && { echo "rotate record: star file is a symlink - refusing"; return 1; }
+        msg="$msg; $(move_star "$role" "$old" "$new" "$stitle")" ;;
+    esac
   fi
   echo "$msg"
 }

@@ -259,3 +259,10 @@ Commit what changed in the repo (`git -C "<repo>" add -A` then `git -C "<repo>" 
 - What they did themselves today, and that it was theirs on purpose: the installs' admin prompt,
   reading the hooks, turning the plugin on, every restart.
 - What to read next, only now: `WALKTHROUGH.md` (their first hour, what to do later, and § Turning it off to undo all of this).
+- The stage ladder, in one breath: **Hatchery** (set up, gates on, the first report checked), **Lair** (a roadmap and briefs that return
+  as verified reports), **Expansion** (optional and experimental) and **Hive** (the scheduled loop under a ceiling). They are reached by
+  doing, not installed; `WALKTHROUGH.md` § Later names each stage's check and `README.md` § Stages defines them.
+
+Setup has no Expansion step and sets nothing up for it. If they later want that optional, experimental stage, `agents/SEATS.md` in
+their repo is the whole description; it needs `AGENTS_REPO` set in their user settings (step 5 does that), the desktop app's session
+tools, and a file they create themselves, `agents/seats.conf`. Do not offer to create that file for them: it is theirs.

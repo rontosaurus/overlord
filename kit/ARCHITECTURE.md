@@ -49,11 +49,11 @@ Claude Code user settings.
   hatchery/kit/  (the unpacked kit; a newer kit is unpacked over it)       your repo  (a copy of kit/template/)
  +-----------------------------------------------+                  +------------------------------------------+
  | plugin/          the Claude Code plugin       |                  | CLAUDE.md          the rules             |
- |   skills/        overlord, overmind           |  hooks find the  | roadmap/           decision log, goals,  |
+ |   skills/        overlord, overmind, adjutant |  hooks find the  | roadmap/           decision log, goals,  |
  |   agents/        9 subagent personas          |  repo through    |                    home-setup, specs     |
  |   hooks/         guard-bash, guard-tools,     |  AGENTS_REPO --->| agents/ROUTING.md  the page that runs    |
  |                  session-start, session-end,  |                  | agents/guard.conf  H1 / H4 targets       |
- |                  context-watch; check-gates   |                  | agents/estate.env  turns the gates on    |
+ |                  context-watch, role-guard    |                  | agents/estate.env  turns the gates on    |
  | dropin/          settings merge + deny rules  |                  | agents/bin/        tick, strategist,     |
  | mods/overlord-board  optional band and pane   |<--- board.json --|                    act, drift, board ... |
  +-----------------------------------------------+                  | agents/prompts/    tick, strategist,     |
@@ -68,14 +68,15 @@ Claude Code user settings.
 
 ### The plugin (`plugin/`)
 
-A Claude Code plugin named `hatchery` (`plugin/.claude-plugin/plugin.json`, version 0.2.0). The
+A Claude Code plugin named `hatchery` (`plugin/.claude-plugin/plugin.json`, version 0.3.0). The
 `kit/` folder is its marketplace root (`.claude-plugin/marketplace.json`), so Claude Code loads it in
 place from the unpacked folder.
 
-**Two skills.** `skills/overlord/SKILL.md` is the overlord's operating procedure
+**Three skills.** `skills/overlord/SKILL.md` is the overlord's operating procedure
 (`/hatchery:overlord`): wake, route, brief, verify, record, close out. `skills/overmind/SKILL.md` is
-the framework review (`/hatchery:overmind`). They are skills, not subagents: they run in the session
-you are sitting in, with that session's model.
+the framework review (`/hatchery:overmind`). `skills/adjutant/SKILL.md` is the same attended role one stage later, with the optional,
+experimental Expansion side sessions (`/hatchery:adjutant`); it checks first that the stage can run here and otherwise sends you back to
+the overlord procedure. They are skills, not subagents: they run in the session you are sitting in, with that session's model.
 
 **Nine personas** in `plugin/agents/`, each a Markdown file whose front matter fixes its tools and
 model:
@@ -104,16 +105,19 @@ are read-only by instruction, and the hooks still apply to them like to anyone e
 | `PreToolUse`, matcher `mcp__.*\|WebFetch` | `guard-tools.sh` | H1 for connector and web-fetch calls |
 | `SessionStart` | `session-start.sh` | H5: register the session, print the other live sessions and context |
 | `UserPromptSubmit` | `context-watch.sh` | H6: a context-size notice, never a block |
+| `PreToolUse` (every tool, matcher `^.*$`) and `UserPromptSubmit` | `role-guard.sh` (then `role-guard.py`) | the role guard (Expansion, optional, experimental): scopes a session that is a seat; silent for any other. Both entries set `"timeout": 10`; only the `PreToolUse` one sets `"onFailure": "block"`. Both run `bash "${CLAUDE_PLUGIN_ROOT}/hooks/role-guard.sh"`. The matcher was security-read and accepted; `hooks.json` is the authority. |
 | `SessionEnd` | `session-end.sh` | H5: remove the registration |
 
-`check-gates.sh` is not wired to an event: it is the regression runner for `cases.txt`, and
+`check-gates.sh` and `check-seats.sh` are not wired to an event: they are the regression runners (`cases.txt`; `role-cases.jsonl` for the role guard), and
 `check-gates.sh --live "<command>"` runs one command text through `guard-bash.sh` with your real
 configuration without executing it. H3 (a pre-commit secret scan) is designed but not shipped. H7's
 other half is not a script at all: it is the permission deny rules the drop-in adds.
 
-Every hook is inert unless `AGENTS_REPO` (or, when that is unset, the folder the session was opened
+Every hook except the role guard is inert unless `AGENTS_REPO` (or, when that is unset, the folder the session was opened
 in) contains `agents/estate.env`. Configuration files are parsed line by line as `KEY=VALUE` text and
-never sourced or executed. Without `jq` the gates are off, and the session-start hook says so.
+never sourced or executed. Without `jq` the gates are off, and the session-start hook says so. The role guard is the one hook with its
+own switch, the file `agents/seats.conf` (section 3, Expansion): with the file absent **and** no role-state folder on the machine it drains its
+input and exits 0. On a machine that has ever opened a seat that fast path no longer applies, so it is not called inert there.
 
 ### The template repo (`template/`)
 
@@ -136,32 +140,37 @@ a newer kit never overwrites it.
   the provider API hosts whose writes ask (`H4_PROVIDER_HOSTS`), and your own owner's-hand shapes
   (`H4_ASK_PATTERNS`).
 - **`agents/prompts/`, procedures read as files:** `tick.md` (the headless loop), `strategist.md`
-  (the slow context), `rotation.md` (carry and successor) and `debrief.md` (five close-out questions).
-- **`agents/senses.d/`**: executable checks the tick runs before the model starts (two examples).
+  (the slow context), `rotation.md` (carry and successor) and `debrief.md` (five close-out questions). The Expansion stage adds five more
+  (`adjutant.md`, `coordinator.md`, `job.md`, `session-title.md` and a live-session section in `strategist.md`).
+- **`agents/senses.d/`**: executable checks the tick runs before the model starts (three examples, one of which reports tracked changes left uncommitted for more than a day).
   **`agents/systemd/`**: timer, service and cron examples for the tick. **`agents/state/`**: section 5.
 
 The tools in `agents/bin/` are small scripts, bash or Python standard library only, with their own
-tests (`test_board.py`, `test_usage.py`):
+tests (`bin/test_*`, one per tool or family):
 
 | Tool | What it does |
 |---|---|
 | `tick` | The governor loop's wrapper: `tick` (daily), `tick weekly`, `tick senses` (section 6) |
-| `strategist` | The mechanical half of the strategist: `arc`, `lint`, `alarms`; it writes only `state/arc.md` |
+| `strategist` | The mechanical half of the strategist: `arc`, `lint` (`lint --apply-check` checks that the weekly brief differs from its committed form only under `## Decided`), `alarms`, and `direction` (open work against `goals.md`: what serves each goal, which goals are idle, which rows have no goal); it writes only `state/arc.md` |
 | `act` | One activity row per action: what, the undo, the proof |
 | `drift` | One drift line: timestamp, kind, initiative, message |
 | `note-to-overmind` | One line on the channel the overmind reads at review |
-| `rehydrate` | The overlord's wake view of `overlord.md`, at most 6 KB, with alarms |
+| `rehydrate` | The overlord's wake view of `overlord.md`, at most 6 KB, with alarms and a `NEXT` line (the bullets of `next.md`); `--now <ISO>` pins the clock |
 | `archive-state` | Moves settled rows out of `overlord.md` byte for byte; dry run unless `--apply` |
 | `board` | Renders the state files to a local read-only page and `board.json`; no server, no network |
 | `usage` | A token ledger of sessions and subagents, priced at API list price as a measure of work |
 | `rotate`, `carry` | The file side of session rotation, and the audit that every rotation wrote its carry |
+| `ceiling` | The unattended ceiling as a readout: spent and left today against `daily_usd` and `daily_turns`; exit 1 when spent or on any error |
+| `pulse` | Recurring patterns in the drift log, notes, debriefs and reports, ranked into `state/pulse.md`, for the review |
+| `stage-check` | The four stages as commands (`README.md` § Stages); read-only |
+| `star`, `handoff`, `seats`, `coordinate` | The optional, experimental Expansion stage only; see `agents/SEATS.md` and section 3 |
 
 ### The settings drop-in (`dropin/`)
 
 `merge-settings.sh` adds four things to `~/.claude/settings.json` from `hatchery-settings.json`: the
 marketplace entry, the plugin listed as **disabled**, `env.AGENTS_REPO`, and `permissions.deny` rules
 that stop the editor tools from changing the files that govern the agent (your user settings, the
-plugin's hooks, and in your repo `ceiling.json`, `guard.conf`, `estate.env`, `agents/bin/`,
+plugin's hooks, and in your repo `ceiling.json`, `guard.conf`, `seats.conf`, `estate.env`, `agents/bin/`,
 `agents/senses.d/`, `agents/prompts/`, `costs.tsv` and `.claude/`). It is a dry run unless you pass
 `--apply`, keeps a dated backup, never prints your other values, keeps yours where you already have
 one, and refuses a file it cannot parse. Turning the plugin on is always your own action.
@@ -230,6 +239,17 @@ directly: every finding reaches you through the overlord, quoted.
   the doing; questions about the framework that change nothing may be answered there, and any other
   work goes to the overlord.
 
+### Expansion (optional, experimental)
+
+At the Expansion stage the attended role is called the adjutant; it is the overlord with the same rules and the same state files, and
+`/hatchery:overlord` keeps working. Two more roles can run beside it as live sessions, each in its own folder outside the repo:
+a **coordinator** (facts and routing; read-only apart from its ask file, status requests, carry and debriefs) and a **strategist**
+(read-only apart from its six files). One-off **job** sessions are opened for a single task. The adjutant hands work over as a
+**handoff** file and the coordinator answers by appending a `## View` to an **ask** file; the files are the channel and any message is
+only a pointer. A seat has no write to git; the adjutant commits what the seats wrote, by path. Neither seat can spawn a subagent.
+A headless alternative, `agents/bin/coordinate`, answers one ask per run and needs no seats at all; its run has no web, no Agent or Task, no inherited MCP server and no bare Grep or Glob, and it denies credential reads. `agents/SEATS.md` has the tables,
+the formats and the commands. The stage is **experimental and fixture-tested only**.
+
 **Who may write what** (from `ROUTING.md` §1, the skills and the persona `tools:` lines):
 
 | Role | Runs as | Model row | May write |
@@ -241,7 +261,7 @@ directly: every finding reaches you through the overlord, quoted.
 | scout, verifier, researcher | subagent | cheap, cheap, mid | nothing |
 | specialists | subagent | mid to top | nothing; a verdict |
 | strategist | a procedure read as a file, by the tick or the overlord | the caller's | `arc.md`, `priorities.md`, `next.md`, `threads.md`, `brief/` |
-| you | | | `goals.md`, the decision log, `ceiling.json`, `guard.conf`, `estate.env`, `agents/bin/`, `agents/prompts/`, `agents/senses.d/`, the timer or crontab |
+| you | | | `goals.md`, the decision log, `ceiling.json`, `guard.conf`, `seats.conf`, `estate.env`, `agents/bin/`, `agents/prompts/`, `agents/senses.d/`, the timer or crontab |
 
 The last row is enforced, not requested: the deny rules and H7 keep agents from editing the files
 that decide what an agent may do.
@@ -286,13 +306,18 @@ stricter: `ask` is owner's hand, `never` is never, `read` is look only.
 | H4, branch discipline | `git push`, touching `main`, hand-written refs | allowed | block |
 | H5 | (session registry) | notice | notice |
 | H6 | context size | notice | off |
-| H7 | writes to the control files: editor tools by deny rule, shell writes by pattern | block | block |
+| H7 | writes to the control files (`seats.conf` included): editor tools by deny rule, shell writes by pattern | block | block |
+| Role guard (Expansion only) | any tool call or prompt from a session that is a seat: edits outside its few files, any Bash that is not one simple command from a short table, reads of credential paths, network tools, subagents | deny | deny |
 
 A block exits 2 with `BLOCKED by gate Hn: <reason>`, which reaches the model, and appends a
 `hook-block:Hn` drift line. An ask returns a permission prompt to you; approving is the go for exactly
 that command and is logged as `hook-ask:H4`. The hooks fail open on their own errors (in
 `guard-bash.sh`, any error of the script's own exits 0, which allows the call), which is one reason
-they are guard rails and not a sandbox.
+they are guard rails and not a sandbox. **The role guard is the exception: it fails closed for a session that is a seat**, whatever
+the error (a bad `seats.conf`, a missing `python3` or `jq`, a crash, a timeout, a missing allow marker), and says nothing about a
+session that is not one. Neither its script nor its guard ever prints `permissionDecision: "allow"`, so your permission prompts stay.
+The residual is that if the script itself cannot start and Claude Code does not honour `"onFailure": "block"` for plugin hook files,
+a seated call may be allowed; `SECURITY.md` lists it.
 
 **Reviews: one merge gate.** `security` is the only review that blocks a merge. Its triggers are
 ingress, a reverse proxy, tunnels, the identity provider, TLS, network policy, the firewall, a new
@@ -373,13 +398,15 @@ do not break the tools. Most files have exactly one writer.
 | `agents/state/ceiling.json` | daily budget, `tick_mode`, tick model and caps, WIP limits, notify cap, size caps | you only (deny rule and H7) |
 | `agents/state/strategist.json` | timezone, weekly hour, first weekly check-in | you |
 | `agents/state/costs.tsv` | one row per unattended run: model, turns, cost, outcome, origin | `agents/bin/tick` only (deny rule and H7) |
+| `agents/state/handoffs/<date>-<n>-<slug>.md`, `agents/state/asks/<date>-<n>-<slug>.md` | Expansion only: a handoff (your words, what, out of bounds) and the ask the coordinator answers with a `## View` | the adjutant writes handoffs (`agents/bin/handoff`) and creates asks; the coordinator appends its View |
+| `agents/state/pulse.md` | recurring patterns in the framework's own logs, ranked | `agents/bin/pulse` (a `Suggested fixes` section is the overmind's) |
 | `agents/state/arc.md`, `priorities.md`, `next.md`, `threads.md` | the slow context: per-spec arc, ranked priorities, now and on deck, threads waiting on the world | the strategist procedure (`arc --write` for the generated parts) |
 | `agents/state/brief/` | the morning brief and the weekly hour | the strategist procedure |
 | `agents/state/carry/<role>.md`, `carry/closed.tsv` | the rotation carry and the close rows | the rotating session; `agents/bin/rotate record` |
 | `agents/state/archive/` | rows moved out of `overlord.md`, byte for byte | `agents/bin/archive-state --apply` |
 | `roadmap/specs/*.md` | each spec's Status line and dated Log | whoever executes the spec (rule 2 in `CLAUDE.md`) |
 | `roadmap/goals.md`, the decision log in `roadmap/ROADMAP.md` | targets; locked decisions | you only |
-| `agents/guard.conf` | gate targets | you only (the tick refuses to run if it differs from the last commit) |
+| `agents/guard.conf` | gate targets | you only (the tick refuses to run if it differs from the last commit, or if a control file is untracked) |
 | `agents/board-mod.json` | optional layout for the overlord-board mod (title, order, rows, foot); no secret in it | you (setup writes it from your answers) |
 
 **Runtime, git-ignored** (`template/.gitignore`):
@@ -387,7 +414,9 @@ do not break the tools. Most files have exactly one writer.
 | Path | What it holds | Written by |
 |---|---|---|
 | `agents/estate.env` | turns the gates on; optional `SECRET_CLI` | you |
-| `agents/state/sessions/` | `<id>.json` registrations, `<id>.ctx` context tiers, `star-<role>` | the session hooks, `context-watch.sh`, `agents/bin/rotate` |
+| `agents/state/sessions/` | `<id>.json` registrations, `<id>.ctx` context tiers, `star-<ROLE>` (one tab-delimited line: session id, title, the writer's CLI session id, a generation; an empty third field means not live) | the session hooks, `context-watch.sh`, `agents/bin/rotate`, and at Expansion `agents/bin/star` |
+| `~/.local/state/hatchery/roles/<CLI session id>` (outside the repo) | Expansion only: which role the guard has seen a session take; mode 600 in a mode 700 folder | the role guard |
+| `agents/state/runs/role-guard.log` | Expansion only: a line per guard crash | the role guard |
 | `agents/state/runs/` | each tick's log and JSON result | `agents/bin/tick` |
 | `agents/state/senses.tsv` | the latest sense findings | `agents/bin/tick` |
 | `agents/state/usage.tsv` | the token ledger | `agents/bin/usage scan` |
@@ -525,7 +554,9 @@ notice is the cue to rotate.
 2 to 5 KB **carry**: a header line (role, date, why, session id) and five sections, in order: urgent
 in flight, waiting on the owner, done this session, open but not urgent, and what is lost on clear.
 `agents/bin/rotate check` validates the carry, the carry is committed, and `agents/bin/rotate record`
-appends the close row and moves the role's live-session marker to the successor. The next session's
+appends the close row and moves the role's live-session marker (the star file) to the successor, by compare-and-swap under a lock: it moves
+only while the star still names the session being closed, and never moves one that names someone else. The first rotation after an
+upgrade finds no `star-ADJ` and writes one (an old `star-overlord` is left where it is, unread). The next session's
 start hook prints the first 40 lines of a carry written in the last 24 hours; the successor reads it,
 re-checks what was lost on clear, and never re-reads the predecessor's transcript.
 `agents/bin/carry` lists any rotation in the last week whose carry was not written in time, as
@@ -542,7 +573,7 @@ The trust model, what to report and how, and the known limits are in [`SECURITY.
 the technical notes behind it are in [`README.md` § Security](README.md#security). In short: the
 gates are **pattern matches over command text** that catch mistakes and drift, not a sandbox, and the
 owner's-hand list is common shapes, not every shape. Everything runs **as you**. The hooks **fail
-open** on their own errors and are **off** without `jq`, without `agents/estate.env`, or on Windows
+open** on their own errors (the optional role guard fails closed for a seat) and are **off** without `jq`, without `agents/estate.env`, or on Windows
 without Git Bash; setup proves they run. The deny rules cover the editor tools and the shell side of
 H7 is a pattern match, so make the control files read-only to the agent's user for real protection.
 
@@ -577,16 +608,19 @@ enough to ship:
   its own branch and worktree, with per-run turn and budget caps. `ROUTING.md` names the dispatcher
   (`agents/bin/dispatch`) and marks it v2; it is not shipped. In the kit the overlord plays the
   overseer in your session.
-- **A role guard** that boxes a read-only overlord session into an exact allowlist of commands,
-  argument by argument. The first live probes showed it too tight: the guarded session could not even
-  reply to the person it was working for.
-- **A strategist process as the single writer of status**, and persistent overlord and strategist
-  sessions that stay open for a day instead of starting per task. Here the overlord plays those roles.
+- **A role guard and persistent seats, in a reduced form.** The kit used to leave these out because the first live probes showed a
+  guard too tight: the guarded session could not even reply to the person it was working for. They are now here as the optional,
+  experimental **Expansion** stage (section 3), off unless you create `agents/seats.conf`, fixture-tested only and never yet run under a
+  real seated session. The reduction is deliberate: two seats (a coordinator and a strategist), folder-only identification, one
+  simple command per call from a short table, no subagents, and a reply path (a seat may message the sessions its star files name).
+  Still not here: role tickets, topics, a headless dispatcher, board triage and a notify command.
+- **A strategist process as the single writer of status.** The live strategist of my deployment is the only writer of the status
+  tables; here the overlord (or the adjutant) keeps writing them, and the strategist writes only its own six files.
 - **H3**, the pre-commit hook that refuses a secret-shaped string, warns on code changes without a doc
   change, and runs the gate suite when hooks change.
 - **The evaluation tooling**: the report score, the golden-defect replays, the scorecard, and test
   suites for the state files, rotation, the strategist and the evaluator. What ships is the gate suite
-  and the tools' own tests (`test_board.py`, `test_usage.py`, the mod's 51).
+  the role guard's case suite (`check-seats.sh`), and the tools' own tests (`bin/test_*`, the mod's 51).
 - **A heartbeat timer** for the overlord (`ROUTING.md` §1 marks it v2); the kit has the daily tick
   only.
 

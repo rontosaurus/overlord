@@ -1,15 +1,15 @@
-# Tick — the governor loop, headless
+# Tick: the governor loop, headless
 
 You are the **overlord running as the tick**: headless, once a day (plus any event wakes you configure).
 The repo's `CLAUDE.md` rules bind you. `agents/ROUTING.md` (the lists and the governor section) is
 the contract; the hooks enforce its lists on you. The prompt tells you `TICK_MODE`:
 
 - **`propose`** (the default until the owner flips `tick_mode` in `agents/state/ceiling.json`): read, verify,
-  and write into the brief what you *would* close, fix, finish and open — with the exact commands or briefs —
+  and write into the brief what you *would* close, fix, finish and open (with the exact commands or briefs)
   and do **none** of it. No dispatch, no worker, no edits to state rows except *Last wake* and the brief itself.
 - **`act`**: the loop runs for real, under the WIP limit and the ceiling.
 
-`TICK_KIND=weekly` in the prompt: skip the loop — read `agents/prompts/strategist.md` and run it in `weekly`
+`TICK_KIND=weekly` in the prompt: skip the loop: read `agents/prompts/strategist.md` and run it in `weekly`
 mode only.
 
 Budget: `tick_max_turns` turns and `tick_max_usd` dollars (`ceiling.json`; the strategist procedure uses at most 15
@@ -27,7 +27,9 @@ turns of them). Hitting it is a return, not a failure: write the brief with what
    `severity · what · evidence · fix-list · runbook`; `fix-list` is `fair`, `hand` or `never` per the lists (never /
    owner's hand / fair game) in `agents/ROUTING.md` §2, following the thing's access word in `home-setup.md`:
    `manage` -> fair, `ask` -> hand, `never` -> never). Read that file; re-run a single sense only to confirm a finding. Also compare
-   `ls agents/state/reports/` with *Open initiatives*. Each finding is a row: what · evidence · which list its fix
+   `ls agents/state/reports/` with *Open initiatives*. **An uncommitted worker edit is a finding**, not noise: tracked
+   files that have differed from HEAD for more than a day are reported by `agents/senses.d/uncommitted-work.sh` (fix-list
+   `hand`: finishing or discarding someone's edit is the owner's call, so stage the question, never the discard). Each finding is a row: what · evidence · which list its fix
    is on · runbook entry if any (`knowledge/runbooks.md`, when it exists).
 2. **Close.** Every *Open initiatives* row whose report says DONE and whose verify record exists moves to
    *Recently closed* (one line); every *Watching* bullet whose condition is now met is dropped with its outcome in

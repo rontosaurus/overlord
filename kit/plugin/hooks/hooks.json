@@ -12,6 +12,12 @@
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/guard-tools.sh\"" }
         ]
+      },
+      {
+        "matcher": "^.*$",
+        "hooks": [
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/role-guard.sh\"", "timeout": 10, "onFailure": "block" }
+        ]
       }
     ],
     "SessionStart": [
@@ -25,6 +31,11 @@
       {
         "hooks": [
           { "type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/context-watch.sh\"" }
+        ]
+      },
+      {
+        "hooks": [
+          { "type": "command", "command": "bash \"${CLAUDE_PLUGIN_ROOT}/hooks/role-guard.sh\"", "timeout": 10 }
         ]
       }
     ],

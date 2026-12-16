@@ -14,7 +14,8 @@
 # channels that must NEVER receive an automated message: a person's device name, a broadcast
 # target, a shared group channel. Never put a secret here.
 # Examples: a partner's or child's phone name (pat-phone), a family group chat name, a team or club
-# channel, a mailing-list address. Suggested default: everyone you live with plus any group chat you
+# channel, a mailing-list address. (The optional Expansion stage, if you ever turn it on, also reads this list to lint a handoff before it
+# is written; see SEATS.md. Nothing changes for you if you do not.) Suggested default: everyone you live with plus any group chat you
 # are in; adding an entry is free and you can remove it later.
 # Pick identifiers that appear only in a send (a device name, a channel id). A bare first name
 # also blocks reading commands and file paths that merely mention the person - by design, but you
